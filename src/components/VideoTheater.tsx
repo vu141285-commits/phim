@@ -55,6 +55,8 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasResumed, setHasResumed] = useState(false);
+  const [useDirectFallback, setUseDirectFallback] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const currentIdx = playlist.findIndex((m) => m.id === movie.id);
   const prevMovie = currentIdx > 0 ? playlist[currentIdx - 1] : null;
@@ -67,6 +69,8 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
     setBufferedEnd(0);
     setIsPlaying(false);
     setHasResumed(false);
+    setUseDirectFallback(false);
+    setReloadNonce(0);
     setActiveSubIdx(movie.subtitles.length > 0 ? 0 : -1);
     setShowSubMenu(false);
     setShowSpeedMenu(false);
@@ -252,10 +256,9 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
       >
         <video
           ref={videoRef}
-          key={movie.id}
-          src={movie.streamUrl}
+          key={`${movie.id}-${useDirectFallback ? 'direct' : 'proxy'}-${reloadNonce}`}
+          src={useDirectFallback ? movie.downloadUrl : movie.streamUrl}
           poster={movie.posterUrl || undefined}
-          crossOrigin={movie.source === 'github' ? 'anonymous' : undefined}
           playsInline
           preload="metadata"
           onClick={togglePlay}
@@ -272,9 +275,13 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
             setIsPlaying(false);
             if (nextMovie) onSelectMovie(nextMovie);
           }}
-          onError={() => {
+          onError={(e) => {
+            const mediaErr = e.currentTarget.error;
+            const codeDetail = mediaErr
+              ? ` (Mã lỗi ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''})`
+              : '';
             setErrorMsg(
-              `Trình duyệt không giải mã được định dạng ${movie.ext} hoặc luồng phát bị gián đoạn. Bạn có thể tải file gốc về máy để mở bằng VLC.`
+              `Không thể phát ${movie.ext}${codeDetail}. Bạn có thể thử phát lại, chuyển luồng trực tiếp hoặc tải file gốc về máy.`
             );
           }}
           className="w-full h-full object-contain bg-black cursor-pointer"
@@ -336,16 +343,40 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
 
         {/* Playback error overlay */}
         {errorMsg && (
-          <div className="absolute inset-0 bg-zinc-950/95 flex flex-col items-center justify-center p-6 text-center">
-            <p className="text-sm sm:text-base text-zinc-200 max-w-lg mb-4">{errorMsg}</p>
-            <a
-              href={movie.downloadUrl}
-              download={movie.filename}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors"
-            >
-              <Download className="w-4 h-4" />
-              Tải file phim về máy
-            </a>
+          <div className="absolute inset-0 bg-zinc-950/95 flex flex-col items-center justify-center p-6 text-center z-20">
+            <p className="text-sm sm:text-base text-zinc-200 max-w-lg mb-5">{errorMsg}</p>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg(null);
+                  setReloadNonce((n) => n + 1);
+                }}
+                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium transition-colors cursor-pointer"
+              >
+                Thử phát lại
+              </button>
+              {movie.source === 'github' && !useDirectFallback && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setUseDirectFallback(true);
+                  }}
+                  className="px-4 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-medium transition-colors cursor-pointer"
+                >
+                  Thử link gốc GitHub
+                </button>
+              )}
+              <a
+                href={movie.downloadUrl}
+                download={movie.filename}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                Tải file phim về máy
+              </a>
+            </div>
           </div>
         )}
 
@@ -604,6 +635,9 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
               </>
             )}
           </div>
+          <p className="text-xs text-zinc-500 pt-0.5">
+            Phím tắt: Space Phát/Tạm dừng · ←/→ Tua 10s · M Tắt tiếng · F Toàn màn hình
+          </p>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">

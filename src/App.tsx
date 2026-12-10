@@ -14,13 +14,15 @@ import {
 import { VideoTheater } from './components/VideoTheater';
 import { GitHubSourcePanel } from './components/GitHubSourcePanel';
 import { GitDeployGuide } from './components/GitDeployGuide';
-import type { LocalMovieApi, PlayableMovie, WatchProgressMap } from './types/movie';
+import type { GitHubMovieApi, LocalMovieApi, PlayableMovie, WatchProgressMap } from './types/movie';
 import { formatBytes, formatRelativeDate, formatTime } from './utils/format';
 
 type ActiveTab = 'library' | 'player' | 'github' | 'guide';
 type ViewMode = 'grid' | 'list';
 
 const PROGRESS_STORAGE_KEY = 'cinegit_watch_progress_v1';
+const GITHUB_SOURCE_STORAGE_KEY = 'cinegit_active_github_source_v1';
+const DEFAULT_GITHUB_RELEASE_URL = 'https://github.com/vu141285-commits/phim/releases/tag/no';
 const HERO_BACKDROP_SRC = '/src/assets/images/cinema_theater_backdrop_1796931583541.jpg';
 const DEFAULT_POSTER_SRC = '/src/assets/images/poster_default_reel_1796931584457.jpg';
 
@@ -52,7 +54,15 @@ export default function App() {
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [rootDir, setRootDir] = useState<string>('.');
   const [localMovies, setLocalMovies] = useState<PlayableMovie[]>([]);
+  const [githubMovies, setGithubMovies] = useState<PlayableMovie[]>([]);
   const [browserMovies, setBrowserMovies] = useState<PlayableMovie[]>([]);
+  const [githubSourceUrl, setGithubSourceUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(GITHUB_SOURCE_STORAGE_KEY) || DEFAULT_GITHUB_RELEASE_URL;
+    } catch {
+      return DEFAULT_GITHUB_RELEASE_URL;
+    }
+  });
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -79,28 +89,77 @@ export default function App() {
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const instantOpenRef = useRef<HTMLInputElement>(null);
 
-  const fetchMovies = useCallback(async () => {
+  const fetchMovies = useCallback(async (sourceUrlOverride?: string) => {
     setLoading(true);
     setLoadError(null);
+    const ghUrl = sourceUrlOverride ?? githubSourceUrl;
+
     try {
-      const res = await fetch('/api/movies');
-      if (!res.ok) {
+      const [localRes, ghRes] = await Promise.all([
+        fetch('/api/movies'),
+        ghUrl ? fetch(`/api/github?repo=${encodeURIComponent(ghUrl)}`) : Promise.resolve(null),
+      ]);
+
+      if (!localRes.ok) {
         throw new Error('Không thể đọc danh sách phim từ server.');
       }
-      const data: { rootDir: string; movies: LocalMovieApi[] } = await res.json();
-      setRootDir(data.rootDir || '.');
-      const mapped = data.movies.map(mapLocalMovie);
-      setLocalMovies(mapped);
+
+      const localData: { rootDir: string; movies: LocalMovieApi[] } = await localRes.json();
+      setRootDir(localData.rootDir || '.');
+      setLocalMovies(localData.movies.map(mapLocalMovie));
+
+      if (ghRes && ghRes.ok) {
+        const ghData: {
+          owner: string;
+          repo: string;
+          tag?: string;
+          path?: string;
+          videos: GitHubMovieApi[];
+        } = await ghRes.json();
+        const folderName = ghData.tag
+          ? `GitHub · ${ghData.owner}/${ghData.repo} (${ghData.tag})`
+          : `GitHub · ${ghData.owner}/${ghData.repo}`;
+        const mappedGh: PlayableMovie[] = (ghData.videos || []).map((v) => ({
+          id: `gh:${ghData.owner}/${ghData.repo}/${v.path}`,
+          name: v.name,
+          filename: v.filename,
+          folder: folderName,
+          ext: v.ext,
+          size: v.size,
+          streamUrl:
+            v.streamUrl ||
+            `/api/github/stream?url=${encodeURIComponent(v.downloadUrl)}&filename=${encodeURIComponent(v.filename)}`,
+          downloadUrl: v.downloadUrl,
+          posterUrl: v.posterUrl,
+          subtitles: (v.subtitles || []).map((s) => ({
+            label: s.label,
+            lang: s.lang,
+            url: `/api/github/subtitle?url=${encodeURIComponent(s.downloadUrl)}`,
+            ext: s.ext,
+          })),
+          source: 'github',
+        }));
+        setGithubMovies(mappedGh);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Lỗi kết nối server.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [githubSourceUrl]);
 
   useEffect(() => {
     fetchMovies();
   }, [fetchMovies]);
+
+  const handleSourceUrlChange = useCallback((url: string) => {
+    setGithubSourceUrl(url);
+    try {
+      localStorage.setItem(GITHUB_SOURCE_STORAGE_KEY, url);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
 
   const handleSaveProgress = useCallback((movieId: string, currentTime: number, duration: number) => {
     setWatchProgress((prev) => {
@@ -122,8 +181,8 @@ export default function App() {
   }, []);
 
   const allLibraryMovies = useMemo(() => {
-    return [...localMovies, ...browserMovies];
-  }, [localMovies, browserMovies]);
+    return [...localMovies, ...githubMovies, ...browserMovies];
+  }, [localMovies, githubMovies, browserMovies]);
 
   const folderTabs = useMemo(() => {
     const folders = Array.from(new Set(allLibraryMovies.map((m) => m.folder)));
@@ -162,16 +221,25 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const uploadSingleFile = (file: File): Promise<void> => {
+  const uploadChunk = (
+    chunk: Blob,
+    fileName: string,
+    uploadId: string,
+    chunkIndex: number,
+    totalChunks: number,
+    onProgressBytes: (loadedBytes: number) => void
+  ): Promise<void> => {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload');
-      xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
+      xhr.open('POST', '/api/upload-chunk');
+      xhr.setRequestHeader('x-file-name', encodeURIComponent(fileName));
+      xhr.setRequestHeader('x-upload-id', uploadId);
+      xhr.setRequestHeader('x-chunk-index', String(chunkIndex));
+      xhr.setRequestHeader('x-total-chunks', String(totalChunks));
 
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
-          const pct = Math.round((e.loaded / e.total) * 100);
-          setUploading({ filename: file.name, pct });
+          onProgressBytes(e.loaded);
         }
       };
 
@@ -181,16 +249,34 @@ export default function App() {
         } else {
           try {
             const errJson = JSON.parse(xhr.responseText);
-            reject(new Error(errJson.error || 'Tải lên thất bại.'));
+            reject(new Error(errJson.error || `Tải lên thất bại (HTTP ${xhr.status}).`));
           } catch {
-            reject(new Error('Tải lên thất bại.'));
+            reject(new Error(`Tải lên thất bại (HTTP ${xhr.status}).`));
           }
         }
       };
 
       xhr.onerror = () => reject(new Error('Mất kết nối khi tải file lên server.'));
-      xhr.send(file);
+      xhr.send(chunk);
     });
+  };
+
+  const uploadSingleFile = async (file: File): Promise<void> => {
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB chunks bypass proxy 32MB limit
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const chunk = file.slice(start, end);
+
+      await uploadChunk(chunk, file.name, uploadId, idx, totalChunks, (loadedInChunk) => {
+        const totalLoaded = start + loadedInChunk;
+        const pct = file.size > 0 ? Math.min(100, Math.round((totalLoaded / file.size) * 100)) : 100;
+        setUploading({ filename: file.name, pct });
+      });
+    }
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -723,7 +809,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={fetchMovies}
+                  onClick={() => fetchMovies()}
                   disabled={loading}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
                 >
@@ -849,36 +935,40 @@ export default function App() {
                               ? `${movie.subtitles.length} phụ đề`
                               : movie.modifiedAt
                               ? formatRelativeDate(movie.modifiedAt)
+                              : movie.source === 'github'
+                              ? 'GitHub Release'
                               : 'File cục bộ'}
                           </span>
 
-                          {isConfirming ? (
-                            <div className="flex items-center gap-2 shrink-0">
+                          {movie.source !== 'github' && (
+                            isConfirming ? (
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteMovie(movie)}
+                                  className="text-rose-400 hover:text-rose-300 font-medium cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Xóa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            ) : (
                               <button
                                 type="button"
-                                onClick={() => handleDeleteMovie(movie)}
-                                className="text-rose-400 hover:text-rose-300 font-medium cursor-pointer inline-flex items-center gap-1"
+                                onClick={() => setConfirmDeleteId(movie.id)}
+                                aria-label={`Xóa ${movie.name}`}
+                                className="text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer p-1"
                               >
-                                <Check className="w-3.5 h-3.5" />
-                                Xóa
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                              >
-                                Hủy
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(movie.id)}
-                              aria-label={`Xóa ${movie.name}`}
-                              className="text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer p-1"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            )
                           )}
                         </div>
                       </div>
@@ -924,35 +1014,37 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="shrink-0 flex items-center gap-2">
-                        {isConfirming ? (
-                          <>
+                      {movie.source !== 'github' && (
+                        <div className="shrink-0 flex items-center gap-2">
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteMovie(movie)}
+                                className="text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                              >
+                                Xóa
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                              >
+                                Hủy
+                              </button>
+                            </>
+                          ) : (
                             <button
                               type="button"
-                              onClick={() => handleDeleteMovie(movie)}
-                              className="text-xs text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                              onClick={() => setConfirmDeleteId(movie.id)}
+                              aria-label={`Xóa ${movie.name}`}
+                              className="p-1.5 text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer"
                             >
-                              Xóa
+                              <Trash2 className="w-4 h-4" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                            >
-                              Hủy
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(movie.id)}
-                            aria-label={`Xóa ${movie.name}`}
-                            className="p-1.5 text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -969,7 +1061,14 @@ export default function App() {
 
         {/* TAB 3: GITHUB REPO SOURCE */}
         {activeTab === 'github' && (
-          <GitHubSourcePanel onPlayMovie={(m, list) => handlePlayMovie(m, list)} />
+          <GitHubSourcePanel
+            activeSourceUrl={githubSourceUrl}
+            onSourceUrlChange={(url) => {
+              handleSourceUrlChange(url);
+              fetchMovies(url);
+            }}
+            onPlayMovie={(m, list) => handlePlayMovie(m, list)}
+          />
         )}
 
         {/* TAB 4: GIT DEPLOYMENT GUIDE */}

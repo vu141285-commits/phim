@@ -31,6 +31,7 @@ export interface GitHubMovieApi {
   size: number;
   ext: string;
   downloadUrl: string;
+  streamUrl?: string;
   subtitles: Array<{
     label: string;
     lang: string;

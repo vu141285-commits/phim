@@ -128,6 +128,16 @@ npm start`;
           </pre>
         </div>
       </div>
+
+      {/* Windows 1-click Shortcut */}
+      <div className="border border-zinc-800/90 bg-zinc-900/40 rounded-xl p-6 space-y-3">
+        <h3 className="text-sm font-semibold text-zinc-100">
+          Shortcut 1-Click trên Windows (không cần gõ lệnh)
+        </h3>
+        <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
+          Trong thư mục gốc của dự án đã có sẵn <code className="font-mono text-zinc-200">CineGit.bat</code> và <code className="font-mono text-zinc-200">Tao-Shortcut-Desktop.bat</code>. Nhấp đúp <code className="font-mono text-zinc-200">Tao-Shortcut-Desktop.bat</code> để tạo biểu tượng <strong>CineGit</strong> ngoài Desktop; từ sau chỉ cần bấm đúp ngoài màn hình là server tự chạy và mở trình duyệt tại <code className="font-mono text-zinc-200">http://localhost:3000</code>.
+        </p>
+      </div>
     </div>
   );
 };
