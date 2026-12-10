@@ -1,0 +1,6 @@
+{
+  "name": "CineGit",
+  "description": "Server xem phim trực tiếp từ thư mục cùng cấp và kho lưu trữ Git với hỗ trợ tua mượt mà (HTTP Range), phụ đề VTT/SRT và trình phát rạp chiếu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
