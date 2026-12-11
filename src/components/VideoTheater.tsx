@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Loader2,
   Maximize,
   Minimize,
   Pause,
@@ -10,22 +11,27 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  SlidersHorizontal,
   Subtitles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import type { PlayableMovie, WatchProgressMap } from '../types/movie';
+import type { MediaProbeInfo, PlayableMovie, WatchProgressMap } from '../types/movie';
 import { formatBytes, formatTime } from '../utils/format';
 
 interface VideoTheaterProps {
   movie: PlayableMovie;
   playlist: PlayableMovie[];
   watchProgress: WatchProgressMap;
+  hasFfmpeg?: boolean;
   onSaveProgress: (movieId: string, currentTime: number, duration: number) => void;
   onSelectMovie: (movie: PlayableMovie) => void;
+  onUploadToServerForTranscode?: () => void;
   onClose?: () => void;
 }
+
+type PlaybackMode = 'direct' | 'auto' | 'full';
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
@@ -33,17 +39,31 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   movie,
   playlist,
   watchProgress,
+  hasFfmpeg = true,
   onSaveProgress,
   onSelectMovie,
+  onUploadToServerForTranscode,
   onClose,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const seekBarRef = useRef<HTMLDivElement>(null);
+
+  const initialMode: PlaybackMode =
+    movie.source !== 'browser-file' && movie.nativePlayable === false && hasFfmpeg
+      ? 'auto'
+      : 'direct';
+
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>(initialMode);
+  const [probeInfo, setProbeInfo] = useState<MediaProbeInfo | null>(null);
+  const [streamOffset, setStreamOffset] = useState(0);
+  const [autoSwitchedNotice, setAutoSwitchedNotice] = useState<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [rawTime, setRawTime] = useState(0);
+  const [rawDuration, setRawDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
@@ -53,38 +73,121 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const [activeSubIdx, setActiveSubIdx] = useState<number>(movie.subtitles.length > 0 ? 0 : -1);
   const [showSubMenu, setShowSubMenu] = useState(false);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
+  const [showModeMenu, setShowModeMenu] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasResumed, setHasResumed] = useState(false);
   const [useDirectFallback, setUseDirectFallback] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [shouldAutoPlay, setShouldAutoPlay] = useState(false);
+  const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
 
   const currentIdx = playlist.findIndex((m) => m.id === movie.id);
   const prevMovie = currentIdx > 0 ? playlist[currentIdx - 1] : null;
-  const nextMovie = currentIdx >= 0 && currentIdx < playlist.length - 1 ? playlist[currentIdx + 1] : null;
+  const nextMovie =
+    currentIdx >= 0 && currentIdx < playlist.length - 1 ? playlist[currentIdx + 1] : null;
 
+  // Reset state whenever active movie changes
   useEffect(() => {
+    const startInTranscode =
+      movie.source !== 'browser-file' && movie.nativePlayable === false && hasFfmpeg;
+
+    setPlaybackMode(startInTranscode ? 'auto' : 'direct');
+    setProbeInfo(null);
+    setStreamOffset(0);
+    setAutoSwitchedNotice(
+      startInTranscode
+        ? `Đang phát ${movie.ext} qua bộ giải mã FFmpeg tương thích mọi trình duyệt.`
+        : null
+    );
     setErrorMsg(null);
-    setCurrentTime(0);
-    setDuration(0);
+    setRawTime(0);
+    setRawDuration(0);
     setBufferedEnd(0);
     setIsPlaying(false);
+    setIsBuffering(false);
     setHasResumed(false);
     setUseDirectFallback(false);
     setReloadNonce(0);
+    setShouldAutoPlay(false);
     setActiveSubIdx(movie.subtitles.length > 0 ? 0 : -1);
     setShowSubMenu(false);
     setShowSpeedMenu(false);
-  }, [movie.id, movie.subtitles.length]);
+    setShowModeMenu(false);
+  }, [movie.id, movie.subtitles.length, movie.source, movie.nativePlayable, movie.ext, hasFfmpeg]);
+
+  // Probe media codecs & true duration for local/GitHub videos
+  useEffect(() => {
+    if (movie.source === 'browser-file') return;
+    let cancelled = false;
+
+    const probeUrl =
+      movie.source === 'local-server' && movie.relativePath
+        ? `/api/probe?file=${encodeURIComponent(movie.relativePath)}`
+        : `/api/probe?githubUrl=${encodeURIComponent(movie.downloadUrl)}&filename=${encodeURIComponent(movie.filename)}`;
+
+    fetch(probeUrl)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: MediaProbeInfo | null) => {
+        if (cancelled || !data) return;
+        setProbeInfo(data);
+        if (data.needsTranscode && data.hasFfmpeg && playbackMode === 'direct') {
+          setPlaybackMode('auto');
+          setAutoSwitchedNotice(
+            `Phát hiện codec ${[data.videoCodec, data.audioCodec].filter(Boolean).join('/').toUpperCase()} — tự động bật chế độ giải mã tương thích.`
+          );
+          setReloadNonce((n) => n + 1);
+        }
+      })
+      .catch(() => {
+        // Probe is best-effort enhancement
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [movie.id, movie.source, movie.relativePath, movie.downloadUrl, movie.filename]);
+
+  // Compute effective stream URL
+  const effectiveSrc = useMemo(() => {
+    if (movie.source === 'browser-file') {
+      return movie.streamUrl;
+    }
+
+    if (playbackMode !== 'direct' && hasFfmpeg) {
+      const params = new URLSearchParams();
+      if (movie.source === 'local-server' && movie.relativePath) {
+        params.set('file', movie.relativePath);
+      } else {
+        params.set('githubUrl', movie.downloadUrl);
+        params.set('filename', movie.filename);
+      }
+      if (streamOffset > 0) {
+        params.set('start', streamOffset.toFixed(2));
+      }
+      params.set('mode', playbackMode);
+      return `/api/transcode?${params.toString()}`;
+    }
+
+    return useDirectFallback ? movie.downloadUrl : movie.streamUrl;
+  }, [movie, playbackMode, hasFfmpeg, streamOffset, useDirectFallback]);
+
+  const isTranscodeStream = movie.source !== 'browser-file' && playbackMode !== 'direct';
+  const duration =
+    probeInfo && probeInfo.duration > 0
+      ? probeInfo.duration
+      : rawDuration > 0
+      ? rawDuration + (isTranscodeStream ? streamOffset : 0)
+      : 0;
+  const currentTime = isTranscodeStream ? streamOffset + rawTime : rawTime;
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-
     const tracks = video.textTracks;
     for (let i = 0; i < tracks.length; i++) {
       tracks[i].mode = i === activeSubIdx ? 'showing' : 'hidden';
     }
-  }, [activeSubIdx, movie.id]);
+  }, [activeSubIdx, movie.id, reloadNonce]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -102,6 +205,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
         setShowControls(false);
         setShowSubMenu(false);
         setShowSpeedMenu(false);
+        setShowModeMenu(false);
       }, 2800);
     }
   };
@@ -123,20 +227,27 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
     }
   };
 
-  const seekBy = (delta: number) => {
+  const seekToTime = (targetSeconds: number) => {
+    const clamped = Math.max(0, duration > 0 ? Math.min(duration - 0.5, targetSeconds) : targetSeconds);
+    if (isTranscodeStream) {
+      setStreamOffset(clamped);
+      setRawTime(0);
+      setShouldAutoPlay(true);
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
-    const next = Math.max(0, Math.min(video.duration || 0, video.currentTime + delta));
-    video.currentTime = next;
-    setCurrentTime(next);
+    video.currentTime = clamped;
+    setRawTime(clamped);
+  };
+
+  const seekBy = (delta: number) => {
+    seekToTime(currentTime + delta);
   };
 
   const handleSeekBar = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Number(e.target.value);
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = val;
-    setCurrentTime(val);
+    seekToTime(Number(e.target.value));
   };
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -163,6 +274,27 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
     if (videoRef.current) {
       videoRef.current.playbackRate = speed;
     }
+  };
+
+  const handleModeChange = (mode: PlaybackMode) => {
+    const currentPos = currentTime;
+    setShowModeMenu(false);
+    setErrorMsg(null);
+    setPlaybackMode(mode);
+    if (mode !== 'direct') {
+      setStreamOffset(currentPos);
+      setRawTime(0);
+      setAutoSwitchedNotice(
+        mode === 'full'
+          ? 'Chế độ giải mã toàn phần (H.264/AAC) — tương thích tối đa.'
+          : 'Chế độ tương thích FFmpeg đang hoạt động.'
+      );
+    } else {
+      setStreamOffset(0);
+      setAutoSwitchedNotice(null);
+    }
+    setShouldAutoPlay(isPlaying);
+    setReloadNonce((n) => n + 1);
   };
 
   const toggleFullscreen = () => {
@@ -200,6 +332,24 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
       seekBy(10);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const nextVol = Math.min(1, volume + 0.1);
+      setVolume(nextVol);
+      setIsMuted(false);
+      if (videoRef.current) {
+        videoRef.current.volume = nextVol;
+        videoRef.current.muted = false;
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextVol = Math.max(0, volume - 0.1);
+      setVolume(nextVol);
+      setIsMuted(nextVol === 0);
+      if (videoRef.current) {
+        videoRef.current.volume = nextVol;
+        videoRef.current.muted = nextVol === 0;
+      }
     } else if (e.key.toLowerCase() === 'f') {
       e.preventDefault();
       toggleFullscreen();
@@ -212,17 +362,34 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const handleLoadedMetadata = () => {
     const video = videoRef.current;
     if (!video) return;
-    setDuration(video.duration || 0);
+    setRawDuration(Number.isFinite(video.duration) ? video.duration : 0);
     video.playbackRate = playbackRate;
+    video.volume = volume;
+    video.muted = isMuted;
 
     const saved = watchProgress[movie.id];
-    if (!hasResumed && saved && saved.currentTime > 5 && saved.currentTime < (video.duration || 0) - 10) {
-      video.currentTime = saved.currentTime;
-      setCurrentTime(saved.currentTime);
+    const totalDur = probeInfo?.duration || (Number.isFinite(video.duration) ? video.duration : 0);
+    if (!hasResumed && saved && saved.currentTime > 5 && (!totalDur || saved.currentTime < totalDur - 10)) {
       setHasResumed(true);
+      if (isTranscodeStream) {
+        if (Math.abs(streamOffset - saved.currentTime) > 2) {
+          setStreamOffset(saved.currentTime);
+          setRawTime(0);
+          setShouldAutoPlay(true);
+          setReloadNonce((n) => n + 1);
+          return;
+        }
+      } else {
+        video.currentTime = saved.currentTime;
+        setRawTime(saved.currentTime);
+      }
     }
 
-    // Re-sync text track mode
+    if (shouldAutoPlay) {
+      setShouldAutoPlay(false);
+      video.play().catch(() => {});
+    }
+
     const tracks = video.textTracks;
     for (let i = 0; i < tracks.length; i++) {
       tracks[i].mode = i === activeSubIdx ? 'showing' : 'hidden';
@@ -232,12 +399,15 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
-    setCurrentTime(video.currentTime);
+    const t = video.currentTime;
+    setRawTime(t);
     if (video.buffered.length > 0) {
-      setBufferedEnd(video.buffered.end(video.buffered.length - 1));
+      const end = video.buffered.end(video.buffered.length - 1);
+      setBufferedEnd(isTranscodeStream ? streamOffset + end : end);
     }
-    if (Math.floor(video.currentTime) % 3 === 0 && video.duration > 0) {
-      onSaveProgress(movie.id, video.currentTime, video.duration);
+    const effective = isTranscodeStream ? streamOffset + t : t;
+    if (Math.floor(effective) % 3 === 0 && duration > 0) {
+      onSaveProgress(movie.id, effective, duration);
     }
   };
 
@@ -245,370 +415,519 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
 
   return (
-    <section className="w-full space-y-4">
-      <div
-        ref={containerRef}
-        tabIndex={0}
-        onKeyDown={handleKeyDown}
-        onMouseMove={revealControls}
-        onMouseLeave={() => isPlaying && setShowControls(false)}
-        className="relative w-full aspect-video max-h-[76vh] bg-black rounded-xl overflow-hidden border border-zinc-800/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 group"
-      >
-        <video
-          ref={videoRef}
-          key={`${movie.id}-${useDirectFallback ? 'direct' : 'proxy'}-${reloadNonce}`}
-          src={useDirectFallback ? movie.downloadUrl : movie.streamUrl}
-          poster={movie.posterUrl || undefined}
-          playsInline
-          preload="metadata"
-          onClick={togglePlay}
-          onPlay={() => setIsPlaying(true)}
-          onPause={() => {
-            setIsPlaying(false);
-            if (videoRef.current && videoRef.current.duration > 0) {
-              onSaveProgress(movie.id, videoRef.current.currentTime, videoRef.current.duration);
-            }
-          }}
-          onLoadedMetadata={handleLoadedMetadata}
-          onTimeUpdate={handleTimeUpdate}
-          onEnded={() => {
-            setIsPlaying(false);
-            if (nextMovie) onSelectMovie(nextMovie);
-          }}
-          onError={(e) => {
-            const mediaErr = e.currentTarget.error;
-            const codeDetail = mediaErr
-              ? ` (Mã lỗi ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''})`
-              : '';
-            setErrorMsg(
-              `Không thể phát ${movie.ext}${codeDetail}. Bạn có thể thử phát lại, chuyển luồng trực tiếp hoặc tải file gốc về máy.`
-            );
-          }}
-          className="w-full h-full object-contain bg-black cursor-pointer"
-        >
-          {movie.subtitles.map((sub, idx) => (
-            <track
-              key={sub.url}
-              kind="subtitles"
-              src={sub.url}
-              srcLang={sub.lang}
-              label={sub.label}
-              default={idx === 0}
-            />
-          ))}
-        </video>
-
-        {/* Top gradient overlay with title & close button */}
+    <section className="w-full space-y-5">
+      {/* Ambient theater frame */}
+      <div className="relative">
         <div
-          className={`absolute inset-x-0 top-0 p-4 sm:p-6 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-start justify-between gap-4 transition-opacity duration-200 pointer-events-none ${
-            showControls || !isPlaying ? 'opacity-100' : 'opacity-0'
-          }`}
+          aria-hidden="true"
+          className="pointer-events-none absolute -inset-x-6 -top-4 -bottom-6 bg-[radial-gradient(ellipse_at_center,rgba(225,29,72,0.10),transparent_68%)] blur-2xl"
+        />
+
+        <div
+          ref={containerRef}
+          tabIndex={0}
+          onKeyDown={handleKeyDown}
+          onMouseMove={revealControls}
+          onMouseLeave={() => isPlaying && setShowControls(false)}
+          className="relative w-full aspect-video max-h-[78vh] bg-black rounded-2xl overflow-hidden border border-zinc-800/90 shadow-[0_28px_90px_-24px_rgba(0,0,0,0.9)] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 group"
         >
-          <div className="min-w-0">
-            <h2 className="text-base sm:text-xl font-semibold text-white truncate">
-              {movie.name}
-            </h2>
-            <div className="flex items-center gap-2 text-xs text-zinc-300 mt-1 font-mono tabular-nums">
-              <span>{movie.ext}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(movie.size)}</span>
-              <span aria-hidden="true">·</span>
-              <span className="truncate font-sans">{movie.folder}</span>
-            </div>
-          </div>
-
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Đóng trình phát"
-              className="pointer-events-auto p-2 rounded-lg bg-zinc-900/80 hover:bg-zinc-800 text-zinc-200 border border-zinc-700/70 transition-colors cursor-pointer shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Center play button when paused and no error */}
-        {!isPlaying && !errorMsg && (
-          <button
-            type="button"
+          <video
+            ref={videoRef}
+            key={`${movie.id}-${playbackMode}-${useDirectFallback ? 'direct' : 'proxy'}-${reloadNonce}`}
+            src={effectiveSrc}
+            poster={movie.posterUrl || undefined}
+            playsInline
+            preload="metadata"
             onClick={togglePlay}
-            aria-label="Phát phim"
-            className="absolute inset-0 m-auto w-16 h-16 rounded-full bg-rose-600/95 hover:bg-rose-500 text-white flex items-center justify-center shadow-xl transition-transform duration-150 hover:scale-105 cursor-pointer"
-          >
-            <Play className="w-7 h-7 fill-current ml-0.5" />
-          </button>
-        )}
+            onPlay={() => {
+              setIsPlaying(true);
+              setIsBuffering(false);
+            }}
+            onWaiting={() => setIsBuffering(true)}
+            onCanPlay={() => setIsBuffering(false)}
+            onPause={() => {
+              setIsPlaying(false);
+              if (duration > 0) {
+                onSaveProgress(movie.id, currentTime, duration);
+              }
+            }}
+            onLoadedMetadata={handleLoadedMetadata}
+            onTimeUpdate={handleTimeUpdate}
+            onEnded={() => {
+              setIsPlaying(false);
+              if (nextMovie) onSelectMovie(nextMovie);
+            }}
+            onError={(e) => {
+              setIsBuffering(false);
+              // Automatically try FFmpeg transcoding before failing if available
+              if (movie.source !== 'browser-file' && hasFfmpeg && playbackMode === 'direct') {
+                setPlaybackMode('auto');
+                setAutoSwitchedNotice(
+                  `Định dạng ${movie.ext} cần giải mã lại — đã tự động chuyển sang luồng FFmpeg tương thích.`
+                );
+                setShouldAutoPlay(true);
+                setReloadNonce((n) => n + 1);
+                return;
+              }
+              if (movie.source !== 'browser-file' && hasFfmpeg && playbackMode === 'auto') {
+                setPlaybackMode('full');
+                setAutoSwitchedNotice('Đang chuyển sang giải mã toàn phần (H.264/AAC) để đảm bảo tương thích...');
+                setShouldAutoPlay(true);
+                setReloadNonce((n) => n + 1);
+                return;
+              }
 
-        {/* Playback error overlay */}
-        {errorMsg && (
-          <div className="absolute inset-0 bg-zinc-950/95 flex flex-col items-center justify-center p-6 text-center z-20">
-            <p className="text-sm sm:text-base text-zinc-200 max-w-lg mb-5">{errorMsg}</p>
-            <div className="flex flex-wrap items-center justify-center gap-3">
+              const mediaErr = e.currentTarget.error;
+              const codeDetail = mediaErr
+                ? ` (Mã lỗi ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''})`
+                : '';
+              setErrorMsg(
+                movie.source === 'browser-file'
+                  ? `Trình duyệt không giải mã trực tiếp được định dạng ${movie.ext}${codeDetail}. Bạn có thể tải file lên Server để FFmpeg chuyển mã trực tiếp mọi định dạng.`
+                  : `Không thể phát ${movie.ext}${codeDetail}. Bạn có thể thử phát lại, đổi chế độ phát hoặc tải file gốc về máy.`
+              );
+            }}
+            className="w-full h-full object-contain bg-black cursor-pointer"
+          >
+            {movie.subtitles.map((sub, idx) => (
+              <track
+                key={sub.url}
+                kind="subtitles"
+                src={sub.url}
+                srcLang={sub.lang}
+                label={sub.label}
+                default={idx === 0}
+              />
+            ))}
+          </video>
+
+          {/* Top gradient overlay with title & close button */}
+          <div
+            className={`absolute inset-x-0 top-0 p-4 sm:p-6 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-start justify-between gap-4 transition-opacity duration-200 pointer-events-none ${
+              showControls || !isPlaying ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-semibold text-white truncate">
+                {movie.name}
+              </h2>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-300 mt-1 font-mono tabular-nums">
+                <span>{movie.ext}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatBytes(movie.size)}</span>
+                {probeInfo?.width && probeInfo?.height && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {probeInfo.width}×{probeInfo.height}
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="truncate font-sans">{movie.folder}</span>
+              </div>
+            </div>
+
+            {onClose && (
               <button
                 type="button"
-                onClick={() => {
-                  setErrorMsg(null);
-                  setReloadNonce((n) => n + 1);
-                }}
-                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium transition-colors cursor-pointer"
+                onClick={onClose}
+                aria-label="Đóng trình phát"
+                className="pointer-events-auto p-2 rounded-lg bg-zinc-900/80 hover:bg-zinc-800 text-zinc-200 border border-zinc-700/70 transition-colors cursor-pointer shrink-0"
               >
-                Thử phát lại
+                <X className="w-4 h-4" />
               </button>
-              {movie.source === 'github' && !useDirectFallback && (
+            )}
+          </div>
+
+          {/* Buffering indicator */}
+          {isBuffering && !errorMsg && (
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div className="p-3.5 rounded-full bg-zinc-950/80 border border-zinc-800 text-rose-500">
+                <Loader2 className="w-7 h-7 animate-spin" />
+              </div>
+            </div>
+          )}
+
+          {/* Center play button when paused and no error */}
+          {!isPlaying && !isBuffering && !errorMsg && (
+            <button
+              type="button"
+              onClick={togglePlay}
+              aria-label="Phát phim"
+              className="absolute inset-0 m-auto w-16 h-16 rounded-full bg-rose-600/95 hover:bg-rose-500 text-white flex items-center justify-center shadow-[0_12px_36px_rgba(225,29,72,0.45)] transition-transform duration-150 hover:scale-105 cursor-pointer"
+            >
+              <Play className="w-7 h-7 fill-current ml-0.5" />
+            </button>
+          )}
+
+          {/* Playback error overlay */}
+          {errorMsg && (
+            <div className="absolute inset-0 bg-zinc-950/95 flex flex-col items-center justify-center p-6 text-center z-20">
+              <p className="text-sm sm:text-base text-zinc-200 max-w-lg mb-5 leading-relaxed">
+                {errorMsg}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
                   onClick={() => {
                     setErrorMsg(null);
-                    setUseDirectFallback(true);
+                    setReloadNonce((n) => n + 1);
                   }}
-                  className="px-4 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-medium transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium transition-colors cursor-pointer"
                 >
-                  Thử link gốc GitHub
+                  Thử phát lại
                 </button>
-              )}
-              <a
-                href={movie.downloadUrl}
-                download={movie.filename}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                Tải file phim về máy
-              </a>
-            </div>
-          </div>
-        )}
-
-        {/* Bottom controls bar */}
-        <div
-          className={`absolute inset-x-0 bottom-0 px-4 sm:px-6 pb-4 pt-12 bg-gradient-to-t from-black/90 via-black/60 to-transparent transition-opacity duration-200 ${
-            showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
-          }`}
-        >
-          {/* Timeline scrubber */}
-          <div className="relative flex items-center h-5 mb-2 group/bar">
-            <div className="absolute inset-x-0 h-1 bg-zinc-700/70 rounded-full overflow-hidden pointer-events-none">
-              <div
-                className="h-full bg-zinc-500/70"
-                style={{ width: `${bufferedPct}%` }}
-              />
-            </div>
-            <div
-              className="absolute left-0 h-1 bg-rose-500 rounded-full pointer-events-none"
-              style={{ width: `${progressPct}%` }}
-            />
-            <input
-              type="range"
-              min={0}
-              max={duration || 0}
-              step={0.1}
-              value={currentTime}
-              onChange={handleSeekBar}
-              aria-label="Tua thời gian phim"
-              className="cinema-slider relative z-10 w-full h-5"
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
-            {/* Left controls */}
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
-                className="p-2 rounded-lg text-white hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-current" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => seekBy(-10)}
-                aria-label="Tua lùi 10 giây"
-                title="Tua lùi 10s (←)"
-                className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => seekBy(10)}
-                aria-label="Tua tới 10 giây"
-                title="Tua tới 10s (→)"
-                className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                <RotateCw className="w-4 h-4" />
-              </button>
-
-              {/* Volume */}
-              <div className="flex items-center gap-1.5 ml-1">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  aria-label={isMuted ? 'Bật tiếng' : 'Tắt tiếng'}
-                  className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                >
-                  {isMuted || volume === 0 ? (
-                    <VolumeX className="w-4 h-4" />
-                  ) : (
-                    <Volume2 className="w-4 h-4" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  onChange={handleVolumeChange}
-                  aria-label="Âm lượng"
-                  className="cinema-slider hidden sm:block w-20 bg-zinc-700/70 rounded-full h-1"
-                />
-              </div>
-
-              {/* Timestamp */}
-              <div className="ml-2 text-xs font-mono tabular-nums text-zinc-200 whitespace-nowrap">
-                <span>{formatTime(currentTime)}</span>
-                <span className="text-zinc-500 mx-1">/</span>
-                <span className="text-zinc-400">{formatTime(duration)}</span>
-              </div>
-            </div>
-
-            {/* Right controls */}
-            <div className="flex items-center gap-1 sm:gap-1.5 relative">
-              {prevMovie && (
-                <button
-                  type="button"
-                  onClick={() => onSelectMovie(prevMovie)}
-                  title={`Phim trước: ${prevMovie.name}`}
-                  className="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  Trước
-                </button>
-              )}
-
-              {nextMovie && (
-                <button
-                  type="button"
-                  onClick={() => onSelectMovie(nextMovie)}
-                  title={`Phim tiếp theo: ${nextMovie.name}`}
-                  className="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Tiếp
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              )}
-
-              {/* Subtitles selector */}
-              {movie.subtitles.length > 0 && (
-                <div className="relative">
+                {movie.source === 'browser-file' && onUploadToServerForTranscode && (
+                  <button
+                    type="button"
+                    onClick={onUploadToServerForTranscode}
+                    className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer"
+                  >
+                    Tải lên Server để giải mã
+                  </button>
+                )}
+                {movie.source === 'github' && !useDirectFallback && (
                   <button
                     type="button"
                     onClick={() => {
-                      setShowSubMenu((v) => !v);
-                      setShowSpeedMenu(false);
+                      setErrorMsg(null);
+                      setPlaybackMode('direct');
+                      setUseDirectFallback(true);
                     }}
-                    aria-label="Phụ đề"
-                    className={`p-2 rounded-lg transition-colors cursor-pointer ${
-                      activeSubIdx >= 0
-                        ? 'text-rose-400 hover:bg-white/10'
-                        : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                    }`}
+                    className="px-4 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-medium transition-colors cursor-pointer"
                   >
-                    <Subtitles className="w-4 h-4" />
+                    Thử link gốc GitHub
                   </button>
-                  {showSubMenu && (
-                    <div className="absolute right-0 bottom-11 w-48 bg-zinc-900 border border-zinc-800 rounded-lg py-1 shadow-2xl z-30">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveSubIdx(-1);
-                          setShowSubMenu(false);
-                        }}
-                        className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer ${
-                          activeSubIdx === -1
-                            ? 'text-rose-400 font-semibold bg-zinc-800/60'
-                            : 'text-zinc-300 hover:bg-zinc-800'
-                        }`}
-                      >
-                        Tắt phụ đề
-                      </button>
-                      {movie.subtitles.map((sub, idx) => (
+                )}
+                <a
+                  href={movie.downloadUrl}
+                  download={movie.filename}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  Tải file phim về máy
+                </a>
+              </div>
+            </div>
+          )}
+
+          {/* Bottom controls bar */}
+          <div
+            className={`absolute inset-x-0 bottom-0 px-4 sm:px-6 pb-4 pt-14 bg-gradient-to-t from-black/95 via-black/70 to-transparent transition-opacity duration-200 ${
+              showControls || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            {/* Timeline scrubber with hover timestamp preview */}
+            <div
+              ref={seekBarRef}
+              onMouseMove={(e) => {
+                if (!seekBarRef.current || duration <= 0) return;
+                const rect = seekBarRef.current.getBoundingClientRect();
+                const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                setHoverSeek({ pct: pct * 100, time: pct * duration });
+              }}
+              onMouseLeave={() => setHoverSeek(null)}
+              className="relative flex items-center h-5 mb-2 group/bar"
+            >
+              {hoverSeek && (
+                <div
+                  className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700/80 text-[11px] font-mono tabular-nums text-zinc-100 pointer-events-none whitespace-nowrap shadow-lg"
+                  style={{ left: `${hoverSeek.pct}%` }}
+                >
+                  {formatTime(hoverSeek.time)}
+                </div>
+              )}
+              <div className="absolute inset-x-0 h-1 group-hover/bar:h-1.5 transition-[height] bg-zinc-700/70 rounded-full overflow-hidden pointer-events-none">
+                <div
+                  className="h-full bg-zinc-500/70"
+                  style={{ width: `${bufferedPct}%` }}
+                />
+              </div>
+              <div
+                className="absolute left-0 h-1 group-hover/bar:h-1.5 transition-[height] bg-rose-500 rounded-full pointer-events-none"
+                style={{ width: `${progressPct}%` }}
+              />
+              <input
+                type="range"
+                min={0}
+                max={duration || 0}
+                step={0.1}
+                value={currentTime}
+                onChange={handleSeekBar}
+                aria-label="Tua thời gian phim"
+                className="cinema-slider relative z-10 w-full h-5"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
+              {/* Left controls */}
+              <div className="flex items-center gap-1 sm:gap-1.5">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
+                  className="p-2 rounded-lg text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-current" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(-10)}
+                  aria-label="Tua lùi 10 giây"
+                  title="Tua lùi 10s (←)"
+                  className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(10)}
+                  aria-label="Tua tới 10 giây"
+                  title="Tua tới 10s (→)"
+                  className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+
+                {/* Volume */}
+                <div className="flex items-center gap-1.5 ml-1">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    aria-label={isMuted ? 'Bật tiếng' : 'Tắt tiếng'}
+                    className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    {isMuted || volume === 0 ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={isMuted ? 0 : volume}
+                    onChange={handleVolumeChange}
+                    aria-label="Âm lượng"
+                    className="cinema-slider hidden sm:block w-20 bg-zinc-700/70 rounded-full h-1"
+                  />
+                </div>
+
+                {/* Timestamp */}
+                <div className="ml-2 text-xs font-mono tabular-nums text-zinc-200 whitespace-nowrap">
+                  <span>{formatTime(currentTime)}</span>
+                  <span className="text-zinc-500 mx-1">/</span>
+                  <span className="text-zinc-400">{formatTime(duration)}</span>
+                </div>
+              </div>
+
+              {/* Right controls */}
+              <div className="flex items-center gap-1 sm:gap-1.5 relative">
+                {prevMovie && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectMovie(prevMovie)}
+                    title={`Phim trước: ${prevMovie.name}`}
+                    className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    Trước
+                  </button>
+                )}
+
+                {nextMovie && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectMovie(nextMovie)}
+                    title={`Phim tiếp theo: ${nextMovie.name}`}
+                    className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Tiếp
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {/* Playback compatibility mode switcher (Direct vs FFmpeg) */}
+                {movie.source !== 'browser-file' && hasFfmpeg && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowModeMenu((v) => !v);
+                        setShowSubMenu(false);
+                        setShowSpeedMenu(false);
+                      }}
+                      title="Chế độ giải mã video & âm thanh"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        playbackMode !== 'direct'
+                          ? 'text-rose-400 hover:bg-white/10'
+                          : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">
+                        {playbackMode === 'direct'
+                          ? 'Gốc'
+                          : playbackMode === 'auto'
+                          ? 'Tương thích'
+                          : 'Giải mã full'}
+                      </span>
+                    </button>
+                    {showModeMenu && (
+                      <div className="absolute right-0 bottom-11 w-56 bg-zinc-900 border border-zinc-800 rounded-lg py-1 shadow-2xl z-30">
                         <button
-                          key={sub.url}
                           type="button"
-                          onClick={() => {
-                            setActiveSubIdx(idx);
-                            setShowSubMenu(false);
-                          }}
-                          className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer truncate ${
-                            activeSubIdx === idx
+                          onClick={() => handleModeChange('direct')}
+                          className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer ${
+                            playbackMode === 'direct'
                               ? 'text-rose-400 font-semibold bg-zinc-800/60'
                               : 'text-zinc-300 hover:bg-zinc-800'
                           }`}
                         >
-                          {sub.label} ({sub.ext.replace('.', '').toUpperCase()})
+                          Luồng gốc (HTTP Range 206)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleModeChange('auto')}
+                          className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer ${
+                            playbackMode === 'auto'
+                              ? 'text-rose-400 font-semibold bg-zinc-800/60'
+                              : 'text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          Tương thích (Sửa tiếng/MKV/AVI)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleModeChange('full')}
+                          className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer ${
+                            playbackMode === 'full'
+                              ? 'text-rose-400 font-semibold bg-zinc-800/60'
+                              : 'text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          Giải mã lại toàn phần (H.264/AAC)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Subtitles selector */}
+                {movie.subtitles.length > 0 && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSubMenu((v) => !v);
+                        setShowSpeedMenu(false);
+                        setShowModeMenu(false);
+                      }}
+                      aria-label="Phụ đề"
+                      className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                        activeSubIdx >= 0
+                          ? 'text-rose-400 hover:bg-white/10'
+                          : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <Subtitles className="w-4 h-4" />
+                    </button>
+                    {showSubMenu && (
+                      <div className="absolute right-0 bottom-11 w-52 bg-zinc-900 border border-zinc-800 rounded-lg py-1 shadow-2xl z-30">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSubIdx(-1);
+                            setShowSubMenu(false);
+                          }}
+                          className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer ${
+                            activeSubIdx === -1
+                              ? 'text-rose-400 font-semibold bg-zinc-800/60'
+                              : 'text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          Tắt phụ đề
+                        </button>
+                        {movie.subtitles.map((sub, idx) => (
+                          <button
+                            key={sub.url}
+                            type="button"
+                            onClick={() => {
+                              setActiveSubIdx(idx);
+                              setShowSubMenu(false);
+                            }}
+                            className={`w-full text-left px-3 py-2 text-xs transition-colors cursor-pointer truncate ${
+                              activeSubIdx === idx
+                                ? 'text-rose-400 font-semibold bg-zinc-800/60'
+                                : 'text-zinc-300 hover:bg-zinc-800'
+                            }`}
+                          >
+                            {sub.label} ({sub.ext.replace('.', '').toUpperCase()})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Speed selector */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSpeedMenu((v) => !v);
+                      setShowSubMenu(false);
+                      setShowModeMenu(false);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-mono tabular-nums text-zinc-200 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {playbackRate}x
+                  </button>
+                  {showSpeedMenu && (
+                    <div className="absolute right-0 bottom-11 w-24 bg-zinc-900 border border-zinc-800 rounded-lg py-1 shadow-2xl z-30">
+                      {SPEEDS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => handleSpeedChange(s)}
+                          className={`w-full text-left px-3 py-1.5 text-xs font-mono tabular-nums transition-colors cursor-pointer ${
+                            playbackRate === s
+                              ? 'text-rose-400 font-semibold bg-zinc-800/60'
+                              : 'text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          {s}x
                         </button>
                       ))}
                     </div>
                   )}
                 </div>
-              )}
 
-              {/* Speed selector */}
-              <div className="relative">
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowSpeedMenu((v) => !v);
-                    setShowSubMenu(false);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-mono tabular-nums text-zinc-200 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                  onClick={togglePiP}
+                  aria-label="Hình trong hình"
+                  title="Thu nhỏ nổi (PiP)"
+                  className="hidden sm:inline-flex p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                 >
-                  {playbackRate}x
+                  <PictureInPicture2 className="w-4 h-4" />
                 </button>
-                {showSpeedMenu && (
-                  <div className="absolute right-0 bottom-11 w-24 bg-zinc-900 border border-zinc-800 rounded-lg py-1 shadow-2xl z-30">
-                    {SPEEDS.map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={() => handleSpeedChange(s)}
-                        className={`w-full text-left px-3 py-1.5 text-xs font-mono tabular-nums transition-colors cursor-pointer ${
-                          playbackRate === s
-                            ? 'text-rose-400 font-semibold bg-zinc-800/60'
-                            : 'text-zinc-300 hover:bg-zinc-800'
-                        }`}
-                      >
-                        {s}x
-                      </button>
-                    ))}
-                  </div>
-                )}
+
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
+                  title="Toàn màn hình (F)"
+                  className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+                </button>
               </div>
-
-              <button
-                type="button"
-                onClick={togglePiP}
-                aria-label="Hình trong hình"
-                title="Thu nhỏ nổi (PiP)"
-                className="hidden sm:inline-flex p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                <PictureInPicture2 className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
-                title="Toàn màn hình (F)"
-                className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
-              </button>
             </div>
           </div>
         </div>
@@ -616,7 +935,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
 
       {/* Movie info strip below player */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-1">
-        <div className="space-y-1 min-w-0">
+        <div className="space-y-1.5 min-w-0">
           <h1 className="text-xl sm:text-2xl font-semibold text-zinc-100 tracking-tight truncate">
             {movie.name}
           </h1>
@@ -626,6 +945,14 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
             <span>{movie.ext}</span>
             <span aria-hidden="true">·</span>
             <span>{formatBytes(movie.size)}</span>
+            {probeInfo?.videoCodec && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {[probeInfo.videoCodec, probeInfo.audioCodec].filter(Boolean).join(' / ').toUpperCase()}
+                </span>
+              </>
+            )}
             {movie.subtitles.length > 0 && (
               <>
                 <span aria-hidden="true">·</span>
@@ -635,8 +962,11 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
               </>
             )}
           </div>
-          <p className="text-xs text-zinc-500 pt-0.5">
-            Phím tắt: Space Phát/Tạm dừng · ←/→ Tua 10s · M Tắt tiếng · F Toàn màn hình
+          {autoSwitchedNotice && (
+            <p className="text-xs text-zinc-300">{autoSwitchedNotice}</p>
+          )}
+          <p className="text-xs text-zinc-500">
+            Phím tắt: Space Phát/Tạm dừng · ←/→ Tua 10s · ↑/↓ Âm lượng · M Tắt tiếng · F Toàn màn hình
           </p>
         </div>
 
@@ -644,7 +974,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
           <a
             href={movie.downloadUrl}
             download={movie.filename}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
             Tải xuống

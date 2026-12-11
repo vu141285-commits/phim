@@ -10,10 +10,19 @@ import {
   Search,
   Trash2,
   Upload,
+  User as UserIcon,
 } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { VideoTheater } from './components/VideoTheater';
 import { GitHubSourcePanel } from './components/GitHubSourcePanel';
 import { GitDeployGuide } from './components/GitDeployGuide';
+import { AuthModal } from './components/AuthModal';
+import {
+  auth,
+  ensureUserProfile,
+  loadCloudWatchProgress,
+  saveCloudWatchProgress,
+} from './firebase';
 import type { GitHubMovieApi, LocalMovieApi, PlayableMovie, WatchProgressMap } from './types/movie';
 import { formatBytes, formatRelativeDate, formatTime } from './utils/format';
 
@@ -26,7 +35,21 @@ const DEFAULT_GITHUB_RELEASE_URL = 'https://github.com/vu141285-commits/phim/rel
 const HERO_BACKDROP_SRC = '/src/assets/images/cinema_theater_backdrop_1796931583541.jpg';
 const DEFAULT_POSTER_SRC = '/src/assets/images/poster_default_reel_1796931584457.jpg';
 
-function mapLocalMovie(m: LocalMovieApi): PlayableMovie {
+const VIDEO_INPUT_ACCEPT =
+  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.vtt,.srt,.ass,.ssa,.jpg,.jpeg,.png,.webp';
+const INSTANT_OPEN_ACCEPT =
+  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.vtt,.srt,.ass,.ssa';
+const ALL_VIDEO_FILE_REGEX =
+  /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|ts|m2ts|mts|vob|3gp|3g2|mpg|mpeg|rmvb|rm|asf|divx|f4v|ogv|ogg|mxf)$/i;
+const NATIVE_VIDEO_FILE_REGEX = /\.(mp4|m4v|webm|ogv|ogg)$/i;
+
+function mapLocalMovie(m: LocalMovieApi, hasFfmpeg: boolean): PlayableMovie {
+  const thumbUrl = m.posterPath
+    ? `/api/poster?file=${encodeURIComponent(m.posterPath)}`
+    : hasFfmpeg
+    ? `/api/thumbnail?file=${encodeURIComponent(m.relativePath)}`
+    : null;
+
   return {
     id: m.id,
     name: m.name,
@@ -37,7 +60,8 @@ function mapLocalMovie(m: LocalMovieApi): PlayableMovie {
     modifiedAt: m.modifiedAt,
     streamUrl: `/api/stream?file=${encodeURIComponent(m.relativePath)}`,
     downloadUrl: `/api/stream?file=${encodeURIComponent(m.relativePath)}`,
-    posterUrl: m.posterPath ? `/api/poster?file=${encodeURIComponent(m.posterPath)}` : null,
+    posterUrl: thumbUrl,
+    fallbackPosterUrl: DEFAULT_POSTER_SRC,
     subtitles: m.subtitles.map((s) => ({
       label: s.label,
       lang: s.lang,
@@ -46,6 +70,7 @@ function mapLocalMovie(m: LocalMovieApi): PlayableMovie {
     })),
     source: 'local-server',
     relativePath: m.relativePath,
+    nativePlayable: m.nativePlayable,
   };
 }
 
@@ -53,6 +78,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('library');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [rootDir, setRootDir] = useState<string>('.');
+  const [hasFfmpeg, setHasFfmpeg] = useState<boolean>(true);
   const [localMovies, setLocalMovies] = useState<PlayableMovie[]>([]);
   const [githubMovies, setGithubMovies] = useState<PlayableMovie[]>([]);
   const [browserMovies, setBrowserMovies] = useState<PlayableMovie[]>([]);
@@ -85,9 +111,13 @@ export default function App() {
       return {};
     }
   });
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const instantOpenRef = useRef<HTMLInputElement>(null);
+  const lastCloudSyncRef = useRef<Record<string, number>>({});
+  const allMoviesRef = useRef<PlayableMovie[]>([]);
 
   const fetchMovies = useCallback(async (sourceUrlOverride?: string) => {
     setLoading(true);
@@ -104,9 +134,12 @@ export default function App() {
         throw new Error('Không thể đọc danh sách phim từ server.');
       }
 
-      const localData: { rootDir: string; movies: LocalMovieApi[] } = await localRes.json();
+      const localData: { rootDir: string; hasFfmpeg?: boolean; movies: LocalMovieApi[] } =
+        await localRes.json();
+      const serverFfmpeg = localData.hasFfmpeg !== false;
+      setHasFfmpeg(serverFfmpeg);
       setRootDir(localData.rootDir || '.');
-      setLocalMovies(localData.movies.map(mapLocalMovie));
+      setLocalMovies(localData.movies.map((m) => mapLocalMovie(m, serverFfmpeg)));
 
       if (ghRes && ghRes.ok) {
         const ghData: {
@@ -131,6 +164,7 @@ export default function App() {
             `/api/github/stream?url=${encodeURIComponent(v.downloadUrl)}&filename=${encodeURIComponent(v.filename)}`,
           downloadUrl: v.downloadUrl,
           posterUrl: v.posterUrl,
+          fallbackPosterUrl: DEFAULT_POSTER_SRC,
           subtitles: (v.subtitles || []).map((s) => ({
             label: s.label,
             lang: s.lang,
@@ -138,6 +172,7 @@ export default function App() {
             ext: s.ext,
           })),
           source: 'github',
+          nativePlayable: v.nativePlayable,
         }));
         setGithubMovies(mappedGh);
       }
@@ -152,6 +187,37 @@ export default function App() {
     fetchMovies();
   }, [fetchMovies]);
 
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (user && user.emailVerified) {
+        try {
+          await ensureUserProfile(user);
+          const cloudMap = await loadCloudWatchProgress(user);
+          if (Object.keys(cloudMap).length > 0) {
+            setWatchProgress((prev) => {
+              const merged: WatchProgressMap = { ...prev };
+              for (const [id, entry] of Object.entries(cloudMap)) {
+                if (!merged[id] || entry.updatedAt > merged[id].updatedAt) {
+                  merged[id] = entry;
+                }
+              }
+              try {
+                localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(merged));
+              } catch {
+                // Ignore storage quota error
+              }
+              return merged;
+            });
+          }
+        } catch (err) {
+          console.error('Không thể đồng bộ hồ sơ hoặc tiến độ xem phim:', err);
+        }
+      }
+    });
+    return unsubscribe;
+  }, []);
+
   const handleSourceUrlChange = useCallback((url: string) => {
     setGithubSourceUrl(url);
     try {
@@ -161,27 +227,45 @@ export default function App() {
     }
   }, []);
 
-  const handleSaveProgress = useCallback((movieId: string, currentTime: number, duration: number) => {
-    setWatchProgress((prev) => {
-      const next: WatchProgressMap = {
-        ...prev,
-        [movieId]: {
-          currentTime,
-          duration,
-          updatedAt: Date.now(),
-        },
-      };
-      try {
-        localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore quota errors
+  const handleSaveProgress = useCallback(
+    (movieId: string, currentTime: number, duration: number) => {
+      const now = Date.now();
+      setWatchProgress((prev) => {
+        const next: WatchProgressMap = {
+          ...prev,
+          [movieId]: {
+            currentTime,
+            duration,
+            updatedAt: now,
+          },
+        };
+        try {
+          localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore quota errors
+        }
+        return next;
+      });
+
+      if (authUser && authUser.emailVerified && currentTime >= 5) {
+        const lastSync = lastCloudSyncRef.current[movieId] || 0;
+        if (now - lastSync >= 15000) {
+          lastCloudSyncRef.current[movieId] = now;
+          const movieName =
+            allMoviesRef.current.find((m) => m.id === movieId)?.name || 'Phim';
+          void saveCloudWatchProgress(authUser, movieId, movieName, currentTime, duration).catch(
+            (err) => console.error('Lỗi lưu tiến độ đám mây:', err)
+          );
+        }
       }
-      return next;
-    });
-  }, []);
+    },
+    [authUser]
+  );
 
   const allLibraryMovies = useMemo(() => {
-    return [...localMovies, ...githubMovies, ...browserMovies];
+    const list = [...localMovies, ...githubMovies, ...browserMovies];
+    allMoviesRef.current = list;
+    return list;
   }, [localMovies, githubMovies, browserMovies]);
 
   const folderTabs = useMemo(() => {
@@ -212,6 +296,13 @@ export default function App() {
       }
     }
     return allLibraryMovies.find((m) => m.id === latestId) || allLibraryMovies[0];
+  }, [allLibraryMovies, watchProgress]);
+
+  const resumableCount = useMemo(() => {
+    return allLibraryMovies.filter((m) => {
+      const p = watchProgress[m.id];
+      return p && p.currentTime > 5;
+    }).length;
   }, [allLibraryMovies, watchProgress]);
 
   const handlePlayMovie = (movie: PlayableMovie, playlist?: PlayableMovie[]) => {
@@ -301,10 +392,8 @@ export default function App() {
   const handleInstantBrowserOpen = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const fileArr = Array.from(files);
-    const videoFiles = fileArr.filter((f) =>
-      /\.(mp4|webm|mkv|mov|m4v|ogv)$/i.test(f.name)
-    );
-    const subFiles = fileArr.filter((f) => /\.(vtt|srt)$/i.test(f.name));
+    const videoFiles = fileArr.filter((f) => ALL_VIDEO_FILE_REGEX.test(f.name));
+    const subFiles = fileArr.filter((f) => /\.(vtt|srt|ass|ssa)$/i.test(f.name));
 
     const created: PlayableMovie[] = videoFiles.map((vf) => {
       const objectUrl = URL.createObjectURL(vf);
@@ -329,8 +418,10 @@ export default function App() {
         streamUrl: objectUrl,
         downloadUrl: objectUrl,
         posterUrl: null,
+        fallbackPosterUrl: DEFAULT_POSTER_SRC,
         subtitles: matchedSubs,
         source: 'browser-file',
+        nativePlayable: NATIVE_VIDEO_FILE_REGEX.test(vf.name),
       };
     });
 
@@ -368,7 +459,7 @@ export default function App() {
 
   return (
     <div
-      className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col"
+      className="min-h-screen bg-[#060608] text-zinc-100 flex flex-col"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -387,7 +478,7 @@ export default function App() {
         ref={uploadInputRef}
         type="file"
         multiple
-        accept=".mp4,.webm,.mkv,.mov,.m4v,.ogv,.vtt,.srt,.jpg,.jpeg,.png,.webp"
+        accept={VIDEO_INPUT_ACCEPT}
         className="hidden"
         onChange={(e) => {
           handleUploadFiles(e.target.files);
@@ -398,7 +489,7 @@ export default function App() {
         ref={instantOpenRef}
         type="file"
         multiple
-        accept=".mp4,.webm,.mkv,.mov,.m4v,.ogv,.vtt,.srt"
+        accept={INSTANT_OPEN_ACCEPT}
         className="hidden"
         onChange={(e) => {
           handleInstantBrowserOpen(e.target.files);
@@ -418,7 +509,7 @@ export default function App() {
       )}
 
       {/* Top Navigation Bar — Strict 3-zone contract */}
-      <header className="sticky top-0 z-30 bg-[#09090B]/90 backdrop-blur-md border-b border-zinc-800/80">
+      <header className="sticky top-0 z-30 bg-[#060608]/90 backdrop-blur-md border-b border-zinc-800/75">
         <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
@@ -477,8 +568,20 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 primary CTA button */}
-          <div className="shrink-0">
+          {/* Zone 3: Account trigger & primary CTA */}
+          <div className="shrink-0 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-2"
+            >
+              <UserIcon className="w-4 h-4 text-zinc-400" />
+              <span className="max-w-[120px] truncate">
+                {authUser
+                  ? authUser.displayName || authUser.email?.split('@')[0] || 'Tài khoản'
+                  : 'Đăng nhập'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => uploadInputRef.current?.click()}
@@ -554,8 +657,10 @@ export default function App() {
                   movie={activeMovie}
                   playlist={activePlaylist.length > 0 ? activePlaylist : allLibraryMovies}
                   watchProgress={watchProgress}
+                  hasFfmpeg={hasFfmpeg}
                   onSaveProgress={handleSaveProgress}
                   onSelectMovie={(m) => handlePlayMovie(m, activePlaylist)}
+                  onUploadToServerForTranscode={() => uploadInputRef.current?.click()}
                   onClose={() => setActiveTab('library')}
                 />
 
@@ -629,76 +734,109 @@ export default function App() {
           <div className="space-y-8">
             {/* Hero Spotlight or Empty Onboarding Split */}
             {featuredMovie ? (
-              <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch border border-zinc-800/80 bg-zinc-900/35 rounded-xl overflow-hidden">
-                <div className="lg:col-span-6 p-6 sm:p-8 flex flex-col justify-between gap-6">
-                  <div className="space-y-3">
-                    <div className="text-xs font-mono text-zinc-400">
-                      {watchProgress[featuredMovie.id]?.currentTime > 5
-                        ? `Xem tiếp từ ${formatTime(watchProgress[featuredMovie.id].currentTime)}`
-                        : 'Sẵn sàng phát trực tiếp'}
+              <div className="space-y-4">
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-0 items-stretch border border-zinc-800/80 bg-[#0D0D11] rounded-2xl overflow-hidden shadow-[0_24px_70px_-28px_rgba(0,0,0,0.85)]">
+                  <div className="lg:col-span-6 p-7 sm:p-10 flex flex-col justify-between gap-8">
+                    <div className="space-y-3.5">
+                      <div className="text-xs font-mono text-zinc-400">
+                        {watchProgress[featuredMovie.id]?.currentTime > 5
+                          ? `Xem tiếp từ ${formatTime(watchProgress[featuredMovie.id].currentTime)}`
+                          : 'Sẵn sàng phát trực tiếp'}
+                      </div>
+                      <h1 className="text-2xl sm:text-4xl lg:text-[2.6rem] leading-[1.12] font-bold text-white tracking-tight text-balance">
+                        {featuredMovie.name}
+                      </h1>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-zinc-400 font-mono tabular-nums">
+                        <span>{featuredMovie.ext}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatBytes(featuredMovie.size)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-sans">{featuredMovie.folder}</span>
+                        {featuredMovie.subtitles.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-sans text-zinc-300">
+                              {featuredMovie.subtitles.map((s) => s.label).join(', ')}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <h1 className="text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance">
-                      {featuredMovie.name}
-                    </h1>
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-zinc-400 font-mono tabular-nums">
-                      <span>{featuredMovie.ext}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{formatBytes(featuredMovie.size)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-sans">{featuredMovie.folder}</span>
-                      {featuredMovie.subtitles.length > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-sans text-zinc-300">
-                            {featuredMovie.subtitles.map((s) => s.label).join(', ')}
-                          </span>
-                        </>
-                      )}
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handlePlayMovie(featuredMovie, allLibraryMovies)}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        {watchProgress[featuredMovie.id]?.currentTime > 5 ? 'Tiếp tục xem' : 'Phát ngay'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => instantOpenRef.current?.click()}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <FolderOpen className="w-4 h-4" />
+                        Mở file trên máy
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => handlePlayMovie(featuredMovie, allLibraryMovies)}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Play className="w-4 h-4 fill-current" />
-                      {watchProgress[featuredMovie.id]?.currentTime > 5 ? 'Tiếp tục xem' : 'Phát ngay'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => instantOpenRef.current?.click()}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <FolderOpen className="w-4 h-4" />
-                      Mở file trên máy
-                    </button>
+                  <div className="lg:col-span-6 relative min-h-[260px] lg:min-h-[370px] bg-zinc-950 overflow-hidden">
+                    {!heroImgFailed ? (
+                      <img
+                        src={featuredMovie.posterUrl || HERO_BACKDROP_SRC}
+                        alt={featuredMovie.name}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          if (e.currentTarget.src !== new URL(HERO_BACKDROP_SRC, window.location.origin).href) {
+                            e.currentTarget.src = HERO_BACKDROP_SRC;
+                          } else {
+                            setHeroImgFailed(true);
+                          }
+                        }}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-br from-zinc-900 via-zinc-950 to-black flex items-center justify-center">
+                        <Film className="w-12 h-12 text-zinc-700" />
+                      </div>
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-r from-[#0D0D11] via-[#0D0D11]/35 to-transparent lg:block hidden pointer-events-none" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#0D0D11]/85 via-transparent to-transparent lg:hidden pointer-events-none" />
+                  </div>
+                </section>
+
+                {/* Full-width library summary strip below hero split */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 px-1 py-2 border-b border-zinc-800/60 text-xs">
+                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
+                    <span className="text-zinc-500">Tổng số phim</span>
+                    <span className="font-mono tabular-nums text-sm font-semibold text-zinc-100">
+                      {allLibraryMovies.length} phim
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
+                    <span className="text-zinc-500">Đang xem dở</span>
+                    <span className="font-mono tabular-nums text-sm font-semibold text-zinc-100">
+                      {resumableCount} phim
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
+                    <span className="text-zinc-500">Hỗ trợ định dạng</span>
+                    <span className="font-mono text-xs text-zinc-200 truncate">
+                      {hasFfmpeg
+                        ? 'Mọi định dạng (MP4, MKV, AVI, MOV, TS, FLV, WMV)'
+                        : 'MP4, WebM, MOV, OGV'}
+                    </span>
                   </div>
                 </div>
-
-                <div className="lg:col-span-6 relative min-h-[240px] lg:min-h-[320px] bg-zinc-950">
-                  {!heroImgFailed ? (
-                    <img
-                      src={featuredMovie.posterUrl || HERO_BACKDROP_SRC}
-                      alt={featuredMovie.name}
-                      referrerPolicy="no-referrer"
-                      onError={() => setHeroImgFailed(true)}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-zinc-900 via-zinc-950 to-black flex items-center justify-center">
-                      <Film className="w-12 h-12 text-zinc-700" />
-                    </div>
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-r from-[#09090B]/70 via-transparent to-transparent lg:block hidden pointer-events-none" />
-                </div>
-              </section>
+              </div>
             ) : (
               !loading && (
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch border border-zinc-800/80 bg-zinc-900/35 rounded-xl overflow-hidden">
-                  <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-6">
-                    <div className="space-y-3">
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-0 items-stretch border border-zinc-800/80 bg-[#0D0D11] rounded-2xl overflow-hidden">
+                  <div className="lg:col-span-7 p-7 sm:p-10 flex flex-col justify-between gap-7">
+                    <div className="space-y-3.5">
                       <div className="text-xs font-mono text-zinc-400 truncate">
                         Thư mục quét phim: {rootDir}
                       </div>
@@ -706,7 +844,7 @@ export default function App() {
                         Chưa có file phim trong thư mục server
                       </h1>
                       <p className="text-sm sm:text-base text-zinc-400 leading-relaxed max-w-xl">
-                        Đặt file <code className="font-mono text-zinc-200">.mp4</code>, <code className="font-mono text-zinc-200">.webm</code>, <code className="font-mono text-zinc-200">.mkv</code> hoặc phụ đề <code className="font-mono text-zinc-200">.srt / .vtt</code> vào cùng thư mục với server rồi bấm quét lại — hoặc kéo thả trực tiếp file vào trình duyệt.
+                        Đặt file video (MP4, MKV, AVI, MOV, WMV, FLV, TS...) hoặc phụ đề (.srt, .vtt, .ass) vào cùng thư mục với server rồi bấm quét lại — hoặc kéo thả trực tiếp file vào trình duyệt.
                       </p>
                     </div>
 
@@ -737,7 +875,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="lg:col-span-5 relative min-h-[240px] bg-zinc-950">
+                  <div className="lg:col-span-5 relative min-h-[260px] bg-zinc-950 overflow-hidden">
                     {!heroImgFailed ? (
                       <img
                         src={HERO_BACKDROP_SRC}
@@ -751,7 +889,8 @@ export default function App() {
                         <Film className="w-12 h-12 text-zinc-700" />
                       </div>
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent pointer-events-none" />
+                    <div className="absolute inset-0 bg-gradient-to-r from-[#0D0D11] via-[#0D0D11]/30 to-transparent lg:block hidden pointer-events-none" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent lg:hidden pointer-events-none" />
                   </div>
                 </section>
               )
@@ -880,7 +1019,7 @@ export default function App() {
                   return (
                     <article
                       key={movie.id}
-                      className="group border border-zinc-800/80 bg-zinc-900/40 hover:border-zinc-700 rounded-xl overflow-hidden flex flex-col transition-colors"
+                      className="group border border-zinc-800/80 bg-[#0D0D11] hover:border-zinc-700 rounded-xl overflow-hidden flex flex-col transition-colors duration-200"
                     >
                       <button
                         type="button"
@@ -891,11 +1030,17 @@ export default function App() {
                           src={movie.posterUrl || DEFAULT_POSTER_SRC}
                           alt={movie.name}
                           referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          onError={(e) => {
+                            const fallback = movie.fallbackPosterUrl || DEFAULT_POSTER_SRC;
+                            if (e.currentTarget.src !== new URL(fallback, window.location.origin).href) {
+                              e.currentTarget.src = fallback;
+                            }
+                          }}
+                          className="w-full h-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
 
-                        <span className="absolute inset-0 m-auto w-12 h-12 rounded-full bg-zinc-950/80 border border-zinc-700/70 group-hover:bg-rose-600 group-hover:border-rose-500 text-white flex items-center justify-center transition-colors">
+                        <span className="absolute inset-0 m-auto w-12 h-12 rounded-full bg-zinc-950/85 border border-zinc-700/80 group-hover:bg-rose-600 group-hover:border-rose-500 group-hover:scale-105 text-white flex items-center justify-center transition-all duration-150">
                           <Play className="w-5 h-5 fill-current ml-0.5" />
                         </span>
 
@@ -1084,6 +1229,13 @@ export default function App() {
           <span>CineGit · Streaming HTTP Range 206 &amp; WebVTT</span>
         </div>
       </footer>
+
+      <AuthModal
+        open={authModalOpen}
+        user={authUser}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthChanged={(u) => setAuthUser(u)}
+      />
     </div>
   );
 }
