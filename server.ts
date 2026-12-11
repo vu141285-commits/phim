@@ -65,6 +65,8 @@ const IGNORED_DIRS = new Set([
   '.git',
   'dist',
   'src',
+  'server',
+  'public',
   '.aistudio',
   'build',
   'coverage',
@@ -188,7 +190,6 @@ function srtToVtt(srtContent: string): string {
     const lines = block.split('\n').filter((l) => l.trim() !== '');
     if (lines.length === 0) continue;
 
-    // Skip numeric cue index if present
     let startIdx = 0;
     if (/^\d+$/.test(lines[0].trim()) && lines.length > 1) {
       startIdx = 1;
@@ -206,7 +207,6 @@ function srtToVtt(srtContent: string): string {
 }
 
 function formatAssTimeToVtt(t: string): string {
-  // H:MM:SS.cs -> HH:MM:SS.cs0
   const m = t.trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$/);
   if (!m) return t.trim();
   const hh = m[1].padStart(2, '0');
@@ -292,11 +292,26 @@ function scanDirectoryMovies(dir: string, depth = 0): MovieItem[] {
     }
 
     const ext = path.extname(video.name).toLowerCase();
+    if (ext === '.ts' && (video.name.endsWith('.d.ts') || video.name.endsWith('.config.ts') || video.name === 'server.ts')) {
+      continue;
+    }
+    if (ext === '.ts' && stat.size <= 1024 * 1024) {
+      let isMpegTs = false;
+      try {
+        const fd = fs.openSync(fullPath, 'r');
+        const head = Buffer.alloc(1);
+        const bytesRead = fs.readSync(fd, head, 0, 1, 0);
+        fs.closeSync(fd);
+        isMpegTs = bytesRead === 1 && head[0] === 0x47;
+      } catch {
+        isMpegTs = false;
+      }
+      if (!isMpegTs) continue;
+    }
     const stem = path.basename(video.name, ext);
     const stemLower = stem.toLowerCase();
     const relPath = path.relative(ROOT_DIR, fullPath).split(path.sep).join('/');
 
-    // Match subtitles in the same folder
     const matchedSubs: SubtitleItem[] = subtitles
       .filter((sub) => {
         const subStem = path.basename(sub.name, path.extname(sub.name)).toLowerCase();
@@ -319,7 +334,6 @@ function scanDirectoryMovies(dir: string, depth = 0): MovieItem[] {
         };
       });
 
-    // Match poster image in the same folder
     const matchedPoster = images.find((img) => {
       const imgStem = path.basename(img.name, path.extname(img.name)).toLowerCase();
       return (
@@ -408,7 +422,7 @@ async function startServer() {
     res.json({ url: `https://github.com/login/oauth/authorize?${params.toString()}` });
   });
 
-  // GitHub OAuth 2: Callback handler (register both with and without trailing slash)
+  // GitHub OAuth 2: Callback handler
   app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
     const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
     const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
@@ -519,7 +533,7 @@ async function startServer() {
     });
   });
 
-  // List all movies in same directory (and non-system subfolders)
+  // List all movies in same directory
   app.get('/api/movies', (_req: Request, res: Response) => {
     const movies = scanDirectoryMovies(ROOT_DIR).sort((a, b) =>
       a.name.localeCompare(b.name, 'vi')
@@ -531,7 +545,7 @@ async function startServer() {
     });
   });
 
-  // Stream video with full HTTP 206 Range support for smooth seeking
+  // Stream video with full HTTP 206 Range support
   app.get('/api/stream', (req: Request, res: Response) => {
     const relPath = typeof req.query.file === 'string' ? req.query.file : '';
     const resolved = resolveSafePath(relPath);
@@ -565,7 +579,7 @@ async function startServer() {
       const parts = range.replace(/bytes=/, '').split('-');
       const start = parseInt(parts[0], 10);
       const requestedEnd = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunkMax = 8 * 1024 * 1024; // 8MB max chunk per range response for snappy scrubbing
+      const chunkMax = 8 * 1024 * 1024;
       const end = Math.min(
         Number.isNaN(requestedEnd) ? fileSize - 1 : requestedEnd,
         start + chunkMax - 1,
@@ -610,7 +624,7 @@ async function startServer() {
     }
   });
 
-  // Serve subtitle (.vtt natively, .srt converted to .vtt on the fly)
+  // Serve subtitle (.vtt natively, .srt/.ass/.ssa converted to .vtt on the fly)
   app.get('/api/subtitle', (req: Request, res: Response) => {
     const relPath = typeof req.query.file === 'string' ? req.query.file : '';
     const resolved = resolveSafePath(relPath);
@@ -646,7 +660,7 @@ async function startServer() {
     fs.createReadStream(resolved).pipe(res);
   });
 
-  // Upload movie / subtitle / poster directly into the same directory via raw stream
+  // Raw upload into directory
   app.post('/api/upload', (req: Request, res: Response) => {
     const encodedName = req.headers['x-file-name'];
     const rawName = typeof encodedName === 'string' ? decodeURIComponent(encodedName) : '';
@@ -712,7 +726,7 @@ async function startServer() {
     req.pipe(writeStream);
   });
 
-  // Chunked upload (4MB chunks) so large movies bypass reverse-proxy 32MB request body caps
+  // Chunked upload (4MB chunks)
   app.post('/api/upload-chunk', (req: Request, res: Response) => {
     const encodedName = req.headers['x-file-name'];
     const rawName = typeof encodedName === 'string' ? decodeURIComponent(encodedName) : '';
@@ -954,7 +968,6 @@ async function startServer() {
     };
 
     try {
-      // Mode A: GitHub Release Tag (e.g. /releases/tag/no)
       if (releaseTag) {
         const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(releaseTag)}`;
         const ghRes = await fetch(apiUrl, { headers });
@@ -984,7 +997,6 @@ async function startServer() {
         return;
       }
 
-      // Mode B: All Releases on a Repo (/releases)
       if (isReleasesRoot) {
         const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`;
         const ghRes = await fetch(apiUrl, { headers });
@@ -1024,7 +1036,6 @@ async function startServer() {
         return;
       }
 
-      // Mode C: Standard GitHub Repository Contents
       const apiPath = folderPath ? `/${folderPath.replace(/^\/+|\/+$/g, '')}` : '';
       const refQuery = branch ? `?ref=${encodeURIComponent(branch)}` : '';
       const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents${apiPath}${refQuery}`;
@@ -1132,7 +1143,7 @@ async function startServer() {
     }
   });
 
-  // Cache signed GitHub Release CDN redirect URLs for snappy HTTP 206 seeking
+  // Cache signed GitHub Release CDN redirect URLs
   const releaseRedirectCache = new Map<string, { resolvedUrl: string; expiresAt: number }>();
 
   function isAllowedGitHubAssetUrl(targetUrl: string): boolean {
@@ -1171,7 +1182,6 @@ async function startServer() {
         redirect: 'manual',
       });
       const loc = probeRes.headers.get('location');
-      // Cancel body immediately so socket is released
       await probeRes.body?.cancel().catch(() => {});
       if (loc && (loc.startsWith('https://') || loc.startsWith('http://'))) {
         releaseRedirectCache.set(rawUrl, {
@@ -1184,7 +1194,7 @@ async function startServer() {
     return rawUrl;
   }
 
-  // Proxy GitHub video stream with capped 6MB Range 206 chunks & proper video MIME type
+  // Proxy GitHub video stream with capped 6MB Range 206 chunks
   app.get('/api/github/stream', async (req: Request, res: Response) => {
     const targetUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const filename = typeof req.query.filename === 'string' ? req.query.filename : 'video.mp4';
@@ -1198,7 +1208,6 @@ async function startServer() {
     const contentType = MIME_MAP[ext] || 'video/mp4';
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-    // Cap every response to 6MB so reverse proxies (e.g. Cloud Run 32MB limit) never truncate or reject large MP4s
     const MAX_PROXY_CHUNK = 6 * 1024 * 1024;
     let effectiveRange = `bytes=0-${MAX_PROXY_CHUNK - 1}`;
     if (rangeHeader) {
@@ -1235,7 +1244,6 @@ async function startServer() {
         signal: abortCtrl.signal,
       });
 
-      // Retry once if cached signed URL expired
       if ((upstream.status === 403 || upstream.status === 410) && directUrl !== targetUrl) {
         await upstream.body?.cancel().catch(() => {});
         directUrl = await resolveGitHubDownloadUrl(targetUrl, true);
@@ -1293,7 +1301,7 @@ async function startServer() {
     }
   });
 
-  // Proxy remote GitHub subtitle and convert SRT -> VTT to avoid CORS blocks
+  // Proxy remote GitHub subtitle and convert SRT/ASS/SSA -> VTT
   app.get('/api/github/subtitle', async (req: Request, res: Response) => {
     const targetUrl = typeof req.query.url === 'string' ? req.query.url : '';
     if (!isAllowedGitHubAssetUrl(targetUrl)) {
@@ -1457,7 +1465,6 @@ async function startServer() {
     }
   });
 
-  // Live FFmpeg remux / transcode into fragmented MP4 for universal format playback (.mkv, .avi, .wmv, .flv, .ts, .vob, .rmvb, HEVC/AC3)
   app.get('/api/transcode', async (req: Request, res: Response) => {
     if (!HAS_FFMPEG) {
       res.status(501).json({
@@ -1593,7 +1600,6 @@ async function startServer() {
     }
   });
 
-  // Extract & cache 16:9 poster frame from local movie file via FFmpeg
   app.get('/api/thumbnail', (req: Request, res: Response) => {
     if (!HAS_FFMPEG) {
       res.status(404).end();
@@ -1679,7 +1685,7 @@ async function startServer() {
     }
   });
 
-  // Upload a local/staged movie file from server disk directly to a GitHub Release using logged-in OAuth token
+  // Upload a local/staged movie file directly to a GitHub Release using logged-in OAuth token
   app.post('/api/github/publish-asset', async (req: Request, res: Response) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
       res.status(403).json({ error: 'Nguồn yêu cầu không hợp lệ.' });
@@ -1724,7 +1730,6 @@ async function startServer() {
       return;
     }
 
-    // GitHub Release Asset max size is 2 GiB (2,147,483,648 bytes)
     if (stat.size > 2 * 1024 * 1024 * 1024) {
       res.status(400).json({ error: 'GitHub Releases giới hạn tối đa 2 GB cho mỗi file.' });
       return;
@@ -1740,7 +1745,6 @@ async function startServer() {
     };
 
     try {
-      // 1. Find release by tag, or create release if tag does not exist yet
       let releaseId: number | null = null;
       const getRelRes = await fetch(
         `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tag)}`,
@@ -1776,7 +1780,6 @@ async function startServer() {
         return;
       }
 
-      // 2. Stream file directly to GitHub Releases upload endpoint
       const uploadUrl = `https://uploads.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${releaseId}/assets?name=${encodeURIComponent(filename)}`;
       const fileStream = fs.createReadStream(resolved);
       const webBody = Readable.toWeb(fileStream) as unknown as BodyInit;

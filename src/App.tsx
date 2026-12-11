@@ -94,9 +94,11 @@ export default function App() {
 
   const [selectedFolder, setSelectedFolder] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [queueSearch, setQueueSearch] = useState<string>('');
   const [activeMovie, setActiveMovie] = useState<PlayableMovie | null>(null);
   const [activePlaylist, setActivePlaylist] = useState<PlayableMovie[]>([]);
   const [autoPlayToken, setAutoPlayToken] = useState<number>(0);
+  const [isTheaterMode, setIsTheaterMode] = useState<boolean>(false);
 
   const [uploading, setUploading] = useState<{ filename: string; pct: number } | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -270,8 +272,7 @@ export default function App() {
   }, [localMovies, githubMovies, browserMovies]);
 
   const folderTabs = useMemo(() => {
-    const folders = Array.from(new Set(allLibraryMovies.map((m) => m.folder)));
-    return folders;
+    return Array.from(new Set(allLibraryMovies.map((m) => m.folder)));
   }, [allLibraryMovies]);
 
   const filteredMovies = useMemo(() => {
@@ -279,32 +280,35 @@ export default function App() {
       const matchFolder = selectedFolder === 'all' || m.folder === selectedFolder;
       const q = searchQuery.trim().toLowerCase();
       const matchSearch =
-        !q || m.name.toLowerCase().includes(q) || m.filename.toLowerCase().includes(q);
+        !q ||
+        m.name.toLowerCase().includes(q) ||
+        m.filename.toLowerCase().includes(q) ||
+        m.folder.toLowerCase().includes(q);
       return matchFolder && matchSearch;
     });
   }, [allLibraryMovies, selectedFolder, searchQuery]);
 
-  const featuredMovie = useMemo(() => {
-    if (allLibraryMovies.length === 0) return null;
-    // Prefer the most recently watched movie if still in library
-    let latestId: string | null = null;
-    let latestTime = 0;
-    for (const m of allLibraryMovies) {
-      const p = watchProgress[m.id];
-      if (p && p.updatedAt > latestTime) {
-        latestTime = p.updatedAt;
-        latestId = m.id;
-      }
-    }
-    return allLibraryMovies.find((m) => m.id === latestId) || allLibraryMovies[0];
+  const resumableMovies = useMemo(() => {
+    return allLibraryMovies
+      .filter((m) => {
+        const p = watchProgress[m.id];
+        return p && p.currentTime > 5 && (!p.duration || p.currentTime < p.duration - 10);
+      })
+      .sort((a, b) => (watchProgress[b.id]?.updatedAt || 0) - (watchProgress[a.id]?.updatedAt || 0))
+      .slice(0, 4);
   }, [allLibraryMovies, watchProgress]);
 
-  const resumableCount = useMemo(() => {
-    return allLibraryMovies.filter((m) => {
-      const p = watchProgress[m.id];
-      return p && p.currentTime > 5;
-    }).length;
-  }, [allLibraryMovies, watchProgress]);
+  const watchQueue = useMemo(() => {
+    const base = activePlaylist.length > 0 ? activePlaylist : allLibraryMovies;
+    const q = queueSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (m) =>
+        m.id === activeMovie?.id ||
+        m.name.toLowerCase().includes(q) ||
+        m.filename.toLowerCase().includes(q)
+    );
+  }, [activePlaylist, allLibraryMovies, queueSearch, activeMovie]);
 
   const handlePlayMovie = (movie: PlayableMovie, playlist?: PlayableMovie[]) => {
     setActiveMovie(movie);
@@ -355,7 +359,7 @@ export default function App() {
   };
 
   const uploadSingleFile = async (file: File): Promise<void> => {
-    const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB chunks bypass proxy 32MB limit
+    const CHUNK_SIZE = 4 * 1024 * 1024;
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
     const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
@@ -459,6 +463,21 @@ export default function App() {
     }
   };
 
+  const renderPosterImage = (movie: PlayableMovie) => (
+    <img
+      src={movie.posterUrl || DEFAULT_POSTER_SRC}
+      alt={movie.name}
+      referrerPolicy="no-referrer"
+      onError={(e) => {
+        const fallback = movie.fallbackPosterUrl || DEFAULT_POSTER_SRC;
+        if (e.currentTarget.src !== new URL(fallback, window.location.origin).href) {
+          e.currentTarget.src = fallback;
+        }
+      }}
+      className="w-full h-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+    />
+  );
+
   return (
     <div
       className="min-h-screen bg-[#060608] text-zinc-100 flex flex-col"
@@ -511,8 +530,8 @@ export default function App() {
       )}
 
       {/* Top Navigation Bar — Strict 3-zone contract */}
-      <header className="sticky top-0 z-30 bg-[#060608]/90 backdrop-blur-md border-b border-zinc-800/75">
-        <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 bg-[#060608]/95 backdrop-blur-md border-b border-zinc-800/75">
+        <div className="max-w-[1560px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
@@ -533,7 +552,7 @@ export default function App() {
                   : 'border-transparent text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              Thư viện
+              Trang chủ
             </button>
             <button
               type="button"
@@ -544,7 +563,7 @@ export default function App() {
                   : 'border-transparent text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              Trình phát
+              Đang phát
             </button>
             <button
               type="button"
@@ -599,8 +618,8 @@ export default function App() {
         <div className="md:hidden border-t border-zinc-800/60 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium">
           {(
             [
-              ['library', 'Thư viện'],
-              ['player', 'Trình phát'],
+              ['library', 'Trang chủ'],
+              ['player', 'Đang phát'],
               ['github', 'GitHub Repo'],
               ['guide', 'Hướng dẫn Git'],
             ] as Array<[ActiveTab, string]>
@@ -620,7 +639,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-6 py-8 space-y-8">
+      <main className="flex-1 w-full max-w-[1560px] mx-auto px-4 sm:px-6 py-6 space-y-6">
         {/* Upload progress / feedback banner */}
         {uploading && (
           <div className="border border-zinc-800 bg-zinc-900/70 rounded-xl p-4 space-y-2">
@@ -650,65 +669,124 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 1: PLAYER */}
+        {/* TAB 1: YOUTUBE WATCH VIEW (Player + Sticky Up-Next Sidebar) */}
         {activeTab === 'player' && (
-          <div className="space-y-8">
+          <div>
             {activeMovie ? (
-              <>
-                <VideoTheater
-                  movie={activeMovie}
-                  playlist={activePlaylist.length > 0 ? activePlaylist : allLibraryMovies}
-                  watchProgress={watchProgress}
-                  hasFfmpeg={hasFfmpeg}
-                  autoPlayToken={autoPlayToken}
-                  onSaveProgress={handleSaveProgress}
-                  onSelectMovie={(m) => handlePlayMovie(m, activePlaylist)}
-                  onUploadToServerForTranscode={() => uploadInputRef.current?.click()}
-                  onClose={() => setActiveTab('library')}
-                />
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className={isTheaterMode ? 'lg:col-span-12' : 'lg:col-span-8'}>
+                  <VideoTheater
+                    movie={activeMovie}
+                    playlist={activePlaylist.length > 0 ? activePlaylist : allLibraryMovies}
+                    watchProgress={watchProgress}
+                    hasFfmpeg={hasFfmpeg}
+                    autoPlayToken={autoPlayToken}
+                    isTheaterMode={isTheaterMode}
+                    onToggleTheaterMode={() => setIsTheaterMode((v) => !v)}
+                    onSaveProgress={handleSaveProgress}
+                    onSelectMovie={(m) => handlePlayMovie(m, activePlaylist)}
+                    onUploadToServerForTranscode={() => uploadInputRef.current?.click()}
+                    onClose={() => setActiveTab('library')}
+                  />
+                </div>
 
-                {/* Up next list */}
+                {/* YouTube Up-Next Sidebar */}
                 {(activePlaylist.length > 1 || allLibraryMovies.length > 1) && (
-                  <div className="pt-4 border-t border-zinc-800/80 space-y-4">
-                    <h3 className="text-base font-semibold text-zinc-200">
-                      Danh sách phát cùng thư mục
-                    </h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                      {(activePlaylist.length > 0 ? activePlaylist : allLibraryMovies).map((m) => {
+                  <aside
+                    className={`${
+                      isTheaterMode
+                        ? 'lg:col-span-12'
+                        : 'lg:col-span-4 lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.25rem)]'
+                    } bg-[#0B0B0F] border border-zinc-800/80 rounded-2xl p-4 flex flex-col gap-3`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="text-sm font-semibold text-white">
+                        Tiếp theo ({watchQueue.length})
+                      </h3>
+                      {(activePlaylist.length > 4 || allLibraryMovies.length > 4) && (
+                        <div className="relative w-44">
+                          <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={queueSearch}
+                            onChange={(e) => setQueueSearch(e.target.value)}
+                            placeholder="Lọc hàng chờ..."
+                            className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-600"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className={`yt-scroll overflow-y-auto pr-1 ${
+                        isTheaterMode
+                          ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[420px]'
+                          : 'flex flex-col gap-2 max-h-[540px] lg:max-h-[calc(100vh-11.5rem)]'
+                      }`}
+                    >
+                      {watchQueue.map((m) => {
                         const isCurrent = m.id === activeMovie.id;
+                        const prog = watchProgress[m.id];
+                        const pct =
+                          prog && prog.duration > 0
+                            ? Math.min(100, (prog.currentTime / prog.duration) * 100)
+                            : 0;
+
                         return (
                           <button
                             key={m.id}
                             type="button"
                             onClick={() => handlePlayMovie(m, activePlaylist)}
-                            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                            className={`group flex items-start gap-3 p-2 rounded-xl text-left transition-colors cursor-pointer ${
                               isCurrent
-                                ? 'border-rose-500/70 bg-rose-950/20'
-                                : 'border-zinc-800/80 bg-zinc-900/40 hover:bg-zinc-900 hover:border-zinc-700'
+                                ? 'bg-zinc-800/80 border border-zinc-700'
+                                : 'border border-transparent hover:bg-zinc-900/90'
                             }`}
                           >
-                            <div className="text-sm font-medium text-zinc-100 truncate">
-                              {m.name}
+                            <div className="relative w-36 sm:w-40 aspect-video rounded-lg overflow-hidden bg-zinc-950 shrink-0">
+                              {renderPosterImage(m)}
+                              <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <Play className="w-5 h-5 text-white fill-current" />
+                              </div>
+                              {pct > 1 && (
+                                <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-800">
+                                  <div
+                                    className="h-full bg-rose-600"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              )}
                             </div>
-                            <div className="flex items-center gap-2 text-xs text-zinc-400 mt-1 font-mono tabular-nums">
-                              <span>{m.ext}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatBytes(m.size)}</span>
+
+                            <div className="min-w-0 flex-1 py-0.5 space-y-1">
+                              <div
+                                className={`text-sm font-medium leading-snug line-clamp-2 ${
+                                  isCurrent ? 'text-rose-400' : 'text-zinc-100 group-hover:text-white'
+                                }`}
+                              >
+                                {m.name}
+                              </div>
+                              <div className="text-xs text-zinc-400 truncate">
+                                {m.folder}
+                              </div>
+                              <div className="text-[11px] text-zinc-500 font-mono tabular-nums truncate">
+                                {m.ext} · {formatBytes(m.size)}
+                              </div>
                             </div>
                           </button>
                         );
                       })}
                     </div>
-                  </div>
+                  </aside>
                 )}
-              </>
+              </div>
             ) : (
-              <div className="border border-zinc-800/90 bg-zinc-900/40 rounded-xl p-10 text-center space-y-4">
+              <div className="border border-zinc-800/90 bg-zinc-900/40 rounded-2xl p-10 text-center space-y-4">
                 <Film className="w-10 h-10 text-zinc-500 mx-auto" />
                 <div className="space-y-1">
-                  <h2 className="text-lg font-semibold text-zinc-100">Chưa chọn bộ phim nào</h2>
+                  <h2 className="text-lg font-semibold text-zinc-100">Chưa chọn video nào</h2>
                   <p className="text-sm text-zinc-400">
-                    Chọn một phim từ thư viện cùng thư mục, kết nối kho GitHub hoặc mở nhanh một file từ máy tính.
+                    Chọn một video từ trang chủ, kết nối kho GitHub hoặc mở nhanh một file từ máy tính.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -717,7 +795,7 @@ export default function App() {
                     onClick={() => setActiveTab('library')}
                     className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer"
                   >
-                    Về thư viện phim
+                    Về trang chủ
                   </button>
                   <button
                     type="button"
@@ -732,196 +810,79 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: LIBRARY (Same-Directory Movies) */}
+        {/* TAB 2: YOUTUBE HOME FEED */}
         {activeTab === 'library' && (
-          <div className="space-y-8">
-            {/* Hero Spotlight or Empty Onboarding Split */}
-            {featuredMovie ? (
-              <div className="space-y-4">
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-0 items-stretch border border-zinc-800/80 bg-[#0D0D11] rounded-2xl overflow-hidden shadow-[0_24px_70px_-28px_rgba(0,0,0,0.85)]">
-                  <div className="lg:col-span-6 p-7 sm:p-10 flex flex-col justify-between gap-8">
-                    <div className="space-y-3.5">
-                      <div className="text-xs font-mono text-zinc-400">
-                        {watchProgress[featuredMovie.id]?.currentTime > 5
-                          ? `Xem tiếp từ ${formatTime(watchProgress[featuredMovie.id].currentTime)}`
-                          : 'Sẵn sàng phát trực tiếp'}
-                      </div>
-                      <h1 className="text-2xl sm:text-4xl lg:text-[2.6rem] leading-[1.12] font-bold text-white tracking-tight text-balance">
-                        {featuredMovie.name}
-                      </h1>
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-zinc-400 font-mono tabular-nums">
-                        <span>{featuredMovie.ext}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatBytes(featuredMovie.size)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-sans">{featuredMovie.folder}</span>
-                        {featuredMovie.subtitles.length > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans text-zinc-300">
-                              {featuredMovie.subtitles.map((s) => s.label).join(', ')}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => handlePlayMovie(featuredMovie, allLibraryMovies)}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Play className="w-4 h-4 fill-current" />
-                        {watchProgress[featuredMovie.id]?.currentTime > 5 ? 'Tiếp tục xem' : 'Phát ngay'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => instantOpenRef.current?.click()}
-                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <FolderOpen className="w-4 h-4" />
-                        Mở file trên máy
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="lg:col-span-6 relative min-h-[260px] lg:min-h-[370px] bg-zinc-950 overflow-hidden">
-                    {!heroImgFailed ? (
-                      <img
-                        src={featuredMovie.posterUrl || HERO_BACKDROP_SRC}
-                        alt={featuredMovie.name}
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          if (e.currentTarget.src !== new URL(HERO_BACKDROP_SRC, window.location.origin).href) {
-                            e.currentTarget.src = HERO_BACKDROP_SRC;
-                          } else {
-                            setHeroImgFailed(true);
-                          }
-                        }}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-zinc-900 via-zinc-950 to-black flex items-center justify-center">
-                        <Film className="w-12 h-12 text-zinc-700" />
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-r from-[#0D0D11] via-[#0D0D11]/35 to-transparent lg:block hidden pointer-events-none" />
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#0D0D11]/85 via-transparent to-transparent lg:hidden pointer-events-none" />
-                  </div>
-                </section>
-
-                {/* Full-width library summary strip below hero split */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 px-1 py-2 border-b border-zinc-800/60 text-xs">
-                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
-                    <span className="text-zinc-500">Tổng số phim</span>
-                    <span className="font-mono tabular-nums text-sm font-semibold text-zinc-100">
-                      {allLibraryMovies.length} phim
-                    </span>
-                  </div>
-                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
-                    <span className="text-zinc-500">Đang xem dở</span>
-                    <span className="font-mono tabular-nums text-sm font-semibold text-zinc-100">
-                      {resumableCount} phim
-                    </span>
-                  </div>
-                  <div className="flex items-baseline justify-between sm:justify-start sm:gap-3 py-1">
-                    <span className="text-zinc-500">Hỗ trợ định dạng</span>
-                    <span className="font-mono text-xs text-zinc-200 truncate">
-                      {hasFfmpeg
-                        ? 'Mọi định dạng (MP4, MKV, AVI, MOV, TS, FLV, WMV)'
-                        : 'MP4, WebM, MOV, OGV'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              !loading && (
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-0 items-stretch border border-zinc-800/80 bg-[#0D0D11] rounded-2xl overflow-hidden">
-                  <div className="lg:col-span-7 p-7 sm:p-10 flex flex-col justify-between gap-7">
-                    <div className="space-y-3.5">
-                      <div className="text-xs font-mono text-zinc-400 truncate">
-                        Thư mục quét phim: {rootDir}
-                      </div>
-                      <h1 className="text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance">
-                        Chưa có file phim trong thư mục server
-                      </h1>
-                      <p className="text-sm sm:text-base text-zinc-400 leading-relaxed max-w-xl">
-                        Đặt file video (MP4, MKV, AVI, MOV, WMV, FLV, TS...) hoặc phụ đề (.srt, .vtt, .ass) vào cùng thư mục với server rồi bấm quét lại — hoặc kéo thả trực tiếp file vào trình duyệt.
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => uploadInputRef.current?.click()}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Upload className="w-4 h-4" />
-                        Tải phim vào thư mục
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => instantOpenRef.current?.click()}
-                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <FolderOpen className="w-4 h-4" />
-                        Mở thử file từ máy
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('github')}
-                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        Duyệt kho GitHub
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="lg:col-span-5 relative min-h-[260px] bg-zinc-950 overflow-hidden">
-                    {!heroImgFailed ? (
-                      <img
-                        src={HERO_BACKDROP_SRC}
-                        alt="Phòng chiếu phim CineGit"
-                        referrerPolicy="no-referrer"
-                        onError={() => setHeroImgFailed(true)}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-zinc-900 to-black flex items-center justify-center">
-                        <Film className="w-12 h-12 text-zinc-700" />
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-r from-[#0D0D11] via-[#0D0D11]/30 to-transparent lg:block hidden pointer-events-none" />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent lg:hidden pointer-events-none" />
-                  </div>
-                </section>
-              )
-            )}
-
-            {/* Toolbar: Search, Folder Filter, Refresh, View Toggle */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-zinc-800/80 pb-4">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="relative w-full sm:w-64">
-                  <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="space-y-6">
+            {/* Search & Utility Bar + YouTube-style Filter Chips */}
+            <div className="space-y-3.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-xl">
+                  <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Tìm tên phim..."
-                    className="w-full pl-9 pr-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-600"
+                    placeholder="Tìm video trong thư mục hoặc GitHub Release..."
+                    className="w-full pl-10 pr-4 py-2.5 rounded-full bg-zinc-900/90 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-600"
                   />
                 </div>
 
-                {folderTabs.length > 1 && (
-                  <div className="flex items-center gap-1 p-1 bg-zinc-900 rounded-lg border border-zinc-800/80 overflow-x-auto">
+                <div className="flex items-center justify-between sm:justify-end gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => instantOpenRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Mở file trên máy
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => fetchMovies()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    Quét lại
+                  </button>
+
+                  <div className="flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      aria-label="Chế độ lưới"
+                      className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                        viewMode === 'grid' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <LayoutGrid className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('list')}
+                      aria-label="Chế độ danh sách"
+                      className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                        viewMode === 'list' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <List className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* YouTube Category / Folder Chip Row */}
+              {allLibraryMovies.length > 0 && (
+                <div className="flex items-center justify-between gap-4 border-b border-zinc-800/70 pb-3.5">
+                  <div className="yt-scroll flex items-center gap-2 overflow-x-auto pb-1">
                     <button
                       type="button"
                       onClick={() => setSelectedFolder('all')}
-                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                         selectedFolder === 'all'
-                          ? 'bg-zinc-800 text-white'
-                          : 'text-zinc-400 hover:text-zinc-200'
+                          ? 'bg-zinc-100 text-zinc-950'
+                          : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
                       }`}
                     >
                       Tất cả ({allLibraryMovies.length})
@@ -931,58 +892,137 @@ export default function App() {
                         key={folder}
                         type="button"
                         onClick={() => setSelectedFolder(folder)}
-                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                           selectedFolder === folder
-                            ? 'bg-zinc-800 text-white'
-                            : 'text-zinc-400 hover:text-zinc-200'
+                            ? 'bg-zinc-100 text-zinc-950'
+                            : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
                         }`}
                       >
                         {folder}
                       </button>
                     ))}
                   </div>
-                )}
-              </div>
-
-              <div className="flex items-center justify-between md:justify-end gap-3">
-                <span className="text-xs text-zinc-400 font-mono tabular-nums whitespace-nowrap">
-                  {filteredMovies.length} phim
-                </span>
-
-                <button
-                  type="button"
-                  onClick={() => fetchMovies()}
-                  disabled={loading}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  Quét lại
-                </button>
-
-                <div className="flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    aria-label="Chế độ lưới"
-                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-                      viewMode === 'grid' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    <LayoutGrid className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    aria-label="Chế độ danh sách"
-                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-                      viewMode === 'list' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    <List className="w-4 h-4" />
-                  </button>
+                  <span className="hidden sm:inline text-xs text-zinc-500 font-mono tabular-nums whitespace-nowrap">
+                    {filteredMovies.length} video
+                  </span>
                 </div>
-              </div>
+              )}
             </div>
+
+            {/* Empty Onboarding Split when no movies yet */}
+            {!loading && allLibraryMovies.length === 0 && (
+              <section className="grid grid-cols-1 lg:grid-cols-12 gap-0 items-stretch border border-zinc-800/80 bg-[#0D0D11] rounded-2xl overflow-hidden">
+                <div className="lg:col-span-7 p-7 sm:p-10 flex flex-col justify-between gap-7">
+                  <div className="space-y-3.5">
+                    <div className="text-xs font-mono text-zinc-400 truncate">
+                      Thư mục quét video: {rootDir}
+                    </div>
+                    <h1 className="text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance">
+                      Chưa có video nào trong thư mục server
+                    </h1>
+                    <p className="text-sm sm:text-base text-zinc-400 leading-relaxed max-w-xl">
+                      Đặt file video (MP4, MKV, AVI, MOV, WMV, FLV, TS...) hoặc phụ đề (.srt, .vtt, .ass) vào cùng thư mục với server rồi bấm quét lại — hoặc kéo thả trực tiếp file vào trình duyệt.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => uploadInputRef.current?.click()}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Upload className="w-4 h-4" />
+                      Tải video vào thư mục
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => instantOpenRef.current?.click()}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                      Mở thử file từ máy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('github')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-800 hover:bg-zinc-800/80 text-zinc-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Duyệt kho GitHub
+                    </button>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 relative min-h-[260px] bg-zinc-950 overflow-hidden">
+                  {!heroImgFailed ? (
+                    <img
+                      src={HERO_BACKDROP_SRC}
+                      alt="Phòng chiếu CineGit"
+                      referrerPolicy="no-referrer"
+                      onError={() => setHeroImgFailed(true)}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-gradient-to-br from-zinc-900 to-black flex items-center justify-center">
+                      <Film className="w-12 h-12 text-zinc-700" />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-r from-[#0D0D11] via-[#0D0D11]/30 to-transparent lg:block hidden pointer-events-none" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent lg:hidden pointer-events-none" />
+                </div>
+              </section>
+            )}
+
+            {/* Continue Watching Strip */}
+            {!loading &&
+              resumableMovies.length > 0 &&
+              selectedFolder === 'all' &&
+              !searchQuery.trim() && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-base font-semibold text-white">Tiếp tục xem</h2>
+                    <span className="text-xs text-zinc-500">
+                      Nhấn để phát tiếp từ vị trí đã lưu
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    {resumableMovies.map((movie) => {
+                      const prog = watchProgress[movie.id];
+                      const pct =
+                        prog && prog.duration > 0
+                          ? Math.min(100, (prog.currentTime / prog.duration) * 100)
+                          : 0;
+                      return (
+                        <button
+                          key={`resume-${movie.id}`}
+                          type="button"
+                          onClick={() => handlePlayMovie(movie, allLibraryMovies)}
+                          className="group flex items-center gap-3 p-2.5 rounded-xl bg-[#0D0D11] border border-zinc-800/80 hover:border-zinc-700 text-left transition-colors cursor-pointer"
+                        >
+                          <div className="relative w-28 aspect-video rounded-lg overflow-hidden bg-zinc-950 shrink-0">
+                            {renderPosterImage(movie)}
+                            <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                              <Play className="w-4 h-4 text-white fill-current" />
+                            </div>
+                            {pct > 1 && (
+                              <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-800">
+                                <div className="h-full bg-rose-600" style={{ width: `${pct}%` }} />
+                              </div>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="text-sm font-medium text-zinc-100 group-hover:text-white line-clamp-1">
+                              {movie.name}
+                            </div>
+                            <div className="text-xs text-rose-400 font-mono tabular-nums">
+                              Từ {formatTime(prog.currentTime)}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
 
             {loadError && (
               <div className="p-4 rounded-xl border border-rose-900/60 bg-rose-950/30 text-sm text-rose-200">
@@ -992,25 +1032,25 @@ export default function App() {
 
             {/* Loading skeletons */}
             {loading && allLibraryMovies.length === 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                {[1, 2, 3, 4].map((n) => (
-                  <div
-                    key={n}
-                    className="border border-zinc-800/80 bg-zinc-900/40 rounded-xl overflow-hidden animate-pulse"
-                  >
-                    <div className="aspect-video bg-zinc-800/60" />
-                    <div className="p-4 space-y-2">
-                      <div className="h-4 bg-zinc-800 rounded w-3/4" />
-                      <div className="h-3 bg-zinc-800/70 rounded w-1/2" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-7">
+                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                  <div key={n} className="space-y-3 animate-pulse">
+                    <div className="aspect-video bg-zinc-900 rounded-xl" />
+                    <div className="flex gap-3">
+                      <div className="w-9 h-9 rounded-full bg-zinc-900 shrink-0" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-4 bg-zinc-900 rounded w-4/5" />
+                        <div className="h-3 bg-zinc-900 rounded w-1/2" />
+                      </div>
                     </div>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* Movie Grid View */}
+            {/* YouTube-Style 4-Column Responsive Video Grid */}
             {!loading && filteredMovies.length > 0 && viewMode === 'grid' && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-7">
                 {filteredMovies.map((movie) => {
                   const prog = watchProgress[movie.id];
                   const pct =
@@ -1020,81 +1060,76 @@ export default function App() {
                   const isConfirming = confirmDeleteId === movie.id;
 
                   return (
-                    <article
-                      key={movie.id}
-                      className="group border border-zinc-800/80 bg-[#0D0D11] hover:border-zinc-700 rounded-xl overflow-hidden flex flex-col transition-colors duration-200"
-                    >
+                    <article key={movie.id} className="group flex flex-col">
                       <button
                         type="button"
                         onClick={() => handlePlayMovie(movie, filteredMovies)}
-                        className="relative aspect-video bg-zinc-950 overflow-hidden cursor-pointer text-left w-full"
+                        className="relative aspect-video rounded-xl bg-zinc-950 overflow-hidden cursor-pointer text-left w-full"
                       >
-                        <img
-                          src={movie.posterUrl || DEFAULT_POSTER_SRC}
-                          alt={movie.name}
-                          referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            const fallback = movie.fallbackPosterUrl || DEFAULT_POSTER_SRC;
-                            if (e.currentTarget.src !== new URL(fallback, window.location.origin).href) {
-                              e.currentTarget.src = fallback;
-                            }
-                          }}
-                          className="w-full h-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
-                        />
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
-
-                        <span className="absolute inset-0 m-auto w-12 h-12 rounded-full bg-zinc-950/85 border border-zinc-700/80 group-hover:bg-rose-600 group-hover:border-rose-500 group-hover:scale-105 text-white flex items-center justify-center transition-all duration-150">
-                          <Play className="w-5 h-5 fill-current ml-0.5" />
-                        </span>
+                        {renderPosterImage(movie)}
+                        <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex items-center justify-center">
+                          <span className="w-12 h-12 rounded-full bg-black/75 text-white flex items-center justify-center shadow-lg">
+                            <Play className="w-5 h-5 fill-current ml-0.5" />
+                          </span>
+                        </div>
 
                         {pct > 1 && (
-                          <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-800">
-                            <div
-                              className="h-full bg-rose-500"
-                              style={{ width: `${pct}%` }}
-                            />
+                          <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-800/90">
+                            <div className="h-full bg-rose-600" style={{ width: `${pct}%` }} />
                           </div>
                         )}
                       </button>
 
-                      <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                        <div className="space-y-1 min-w-0">
+                      <div className="pt-3 flex items-start gap-3">
+                        <button
+                          type="button"
+                          onClick={() => handlePlayMovie(movie, filteredMovies)}
+                          aria-hidden="true"
+                          tabIndex={-1}
+                          className="w-9 h-9 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-bold text-zinc-300 flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          {movie.folder.charAt(0).toUpperCase()}
+                        </button>
+
+                        <div className="min-w-0 flex-1 space-y-1">
                           <button
                             type="button"
                             onClick={() => handlePlayMovie(movie, filteredMovies)}
-                            className="text-sm font-semibold text-zinc-100 hover:text-white truncate block w-full text-left cursor-pointer"
+                            className="text-[15px] font-semibold text-zinc-100 group-hover:text-white leading-snug line-clamp-2 text-left w-full cursor-pointer"
                           >
                             {movie.name}
                           </button>
 
+                          <div className="text-xs text-zinc-400 truncate">
+                            {movie.folder}
+                          </div>
+
                           {/* Unboxed inline metadata — zero-pill discipline */}
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400 font-mono tabular-nums">
+                          <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-zinc-500 font-mono tabular-nums">
                             <span>{movie.ext}</span>
                             <span aria-hidden="true">·</span>
                             <span>{formatBytes(movie.size)}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="font-sans truncate max-w-[140px]">{movie.folder}</span>
+                            <span className="font-sans">
+                              {movie.subtitles.length > 0
+                                ? `${movie.subtitles.length} phụ đề`
+                                : movie.modifiedAt
+                                ? formatRelativeDate(movie.modifiedAt)
+                                : movie.source === 'github'
+                                ? 'GitHub Release'
+                                : 'File cục bộ'}
+                            </span>
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800/60 text-xs text-zinc-400">
-                          <span className="truncate">
-                            {movie.subtitles.length > 0
-                              ? `${movie.subtitles.length} phụ đề`
-                              : movie.modifiedAt
-                              ? formatRelativeDate(movie.modifiedAt)
-                              : movie.source === 'github'
-                              ? 'GitHub Release'
-                              : 'File cục bộ'}
-                          </span>
-
-                          {movie.source !== 'github' && (
-                            isConfirming ? (
-                              <div className="flex items-center gap-2 shrink-0">
+                        {movie.source !== 'github' && (
+                          <div className="shrink-0 pt-0.5">
+                            {isConfirming ? (
+                              <div className="flex items-center gap-1.5 text-xs">
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteMovie(movie)}
-                                  className="text-rose-400 hover:text-rose-300 font-medium cursor-pointer inline-flex items-center gap-1"
+                                  className="text-rose-400 hover:text-rose-300 font-medium cursor-pointer inline-flex items-center gap-0.5"
                                 >
                                   <Check className="w-3.5 h-3.5" />
                                   Xóa
@@ -1112,13 +1147,13 @@ export default function App() {
                                 type="button"
                                 onClick={() => setConfirmDeleteId(movie.id)}
                                 aria-label={`Xóa ${movie.name}`}
-                                className="text-zinc-500 hover:text-rose-400 transition-colors cursor-pointer p-1"
+                                className="p-1 text-zinc-600 hover:text-rose-400 transition-colors cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            )
-                          )}
-                        </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </article>
                   );
@@ -1141,9 +1176,9 @@ export default function App() {
                         onClick={() => handlePlayMovie(movie, filteredMovies)}
                         className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer group"
                       >
-                        <span className="w-9 h-9 rounded-lg bg-zinc-800 group-hover:bg-rose-600 text-zinc-200 group-hover:text-white flex items-center justify-center transition-colors shrink-0">
-                          <Play className="w-4 h-4 fill-current ml-0.5" />
-                        </span>
+                        <div className="relative w-24 aspect-video rounded-lg overflow-hidden bg-zinc-950 shrink-0">
+                          {renderPosterImage(movie)}
+                        </div>
                         <div className="min-w-0">
                           <div className="text-sm font-medium text-zinc-100 group-hover:text-white truncate">
                             {movie.name}
@@ -1201,7 +1236,7 @@ export default function App() {
 
             {!loading && allLibraryMovies.length > 0 && filteredMovies.length === 0 && (
               <div className="py-12 text-center border border-dashed border-zinc-800 rounded-xl text-sm text-zinc-400">
-                Không tìm thấy bộ phim nào khớp với từ khóa “{searchQuery}”.
+                Không tìm thấy video nào khớp với bộ lọc hiện tại.
               </div>
             )}
           </div>
@@ -1224,8 +1259,8 @@ export default function App() {
       </main>
 
       {/* Quiet footer */}
-      <footer className="border-t border-zinc-800/70 py-5 px-6 mt-auto">
-        <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
+      <footer className="border-t border-zinc-800/70 py-5 px-4 sm:px-6 mt-auto">
+        <div className="max-w-[1560px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-zinc-500">
           <span className="font-mono truncate max-w-full">
             Thư mục phim: {rootDir}
           </span>
