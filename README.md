@@ -28,3 +28,4 @@ git push
 ```
 
 Ngoài ra, ngay trong giao diện web bạn có thể mở tab **GitHub Repo** để nhập `owner/repo` và phát trực tiếp video từ bất kỳ kho GitHub công khai nào.
+https://cinegit.ai.studio/
