@@ -96,6 +96,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeMovie, setActiveMovie] = useState<PlayableMovie | null>(null);
   const [activePlaylist, setActivePlaylist] = useState<PlayableMovie[]>([]);
+  const [autoPlayToken, setAutoPlayToken] = useState<number>(0);
 
   const [uploading, setUploading] = useState<{ filename: string; pct: number } | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -308,6 +309,7 @@ export default function App() {
   const handlePlayMovie = (movie: PlayableMovie, playlist?: PlayableMovie[]) => {
     setActiveMovie(movie);
     setActivePlaylist(playlist || allLibraryMovies);
+    setAutoPlayToken((n) => n + 1);
     setActiveTab('player');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -658,6 +660,7 @@ export default function App() {
                   playlist={activePlaylist.length > 0 ? activePlaylist : allLibraryMovies}
                   watchProgress={watchProgress}
                   hasFfmpeg={hasFfmpeg}
+                  autoPlayToken={autoPlayToken}
                   onSaveProgress={handleSaveProgress}
                   onSelectMovie={(m) => handlePlayMovie(m, activePlaylist)}
                   onUploadToServerForTranscode={() => uploadInputRef.current?.click()}

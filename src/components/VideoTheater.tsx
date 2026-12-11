@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ListVideo,
   Loader2,
   Maximize,
   Minimize,
@@ -25,6 +26,7 @@ interface VideoTheaterProps {
   playlist: PlayableMovie[];
   watchProgress: WatchProgressMap;
   hasFfmpeg?: boolean;
+  autoPlayToken?: number;
   onSaveProgress: (movieId: string, currentTime: number, duration: number) => void;
   onSelectMovie: (movie: PlayableMovie) => void;
   onUploadToServerForTranscode?: () => void;
@@ -35,11 +37,14 @@ type PlaybackMode = 'direct' | 'auto' | 'full';
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
+const AUTO_NEXT_STORAGE_KEY = 'cinegit_auto_next_v1';
+
 export const VideoTheater: React.FC<VideoTheaterProps> = ({
   movie,
   playlist,
   watchProgress,
   hasFfmpeg = true,
+  autoPlayToken = 0,
   onSaveProgress,
   onSelectMovie,
   onUploadToServerForTranscode,
@@ -49,6 +54,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const hideTimerRef = useRef<number | null>(null);
   const seekBarRef = useRef<HTMLDivElement>(null);
+  const pendingAutoPlayRef = useRef<boolean>(autoPlayToken > 0);
 
   const initialMode: PlaybackMode =
     movie.source !== 'browser-file' && movie.nativePlayable === false && hasFfmpeg
@@ -78,13 +84,46 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
   const [hasResumed, setHasResumed] = useState(false);
   const [useDirectFallback, setUseDirectFallback] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [shouldAutoPlay, setShouldAutoPlay] = useState(false);
+  const [shouldAutoPlay, setShouldAutoPlay] = useState(autoPlayToken > 0);
+  const [autoPlayNext, setAutoPlayNext] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTO_NEXT_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
 
   const currentIdx = playlist.findIndex((m) => m.id === movie.id);
   const prevMovie = currentIdx > 0 ? playlist[currentIdx - 1] : null;
   const nextMovie =
     currentIdx >= 0 && currentIdx < playlist.length - 1 ? playlist[currentIdx + 1] : null;
+
+  useEffect(() => {
+    if (autoPlayToken > 0) {
+      pendingAutoPlayRef.current = true;
+      setShouldAutoPlay(true);
+    }
+  }, [autoPlayToken]);
+
+  const toggleAutoPlayNext = () => {
+    setAutoPlayNext((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AUTO_NEXT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  };
+
+  const selectWithAutoPlay = (target: PlayableMovie) => {
+    pendingAutoPlayRef.current = true;
+    setShouldAutoPlay(true);
+    onSelectMovie(target);
+  };
 
   // Reset state whenever active movie changes
   useEffect(() => {
@@ -108,7 +147,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
     setHasResumed(false);
     setUseDirectFallback(false);
     setReloadNonce(0);
-    setShouldAutoPlay(false);
+    setShouldAutoPlay(pendingAutoPlayRef.current);
     setActiveSubIdx(movie.subtitles.length > 0 ? 0 : -1);
     setShowSubMenu(false);
     setShowSpeedMenu(false);
@@ -131,6 +170,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
         if (cancelled || !data) return;
         setProbeInfo(data);
         if (data.needsTranscode && data.hasFfmpeg && playbackMode === 'direct') {
+          pendingAutoPlayRef.current = pendingAutoPlayRef.current || isPlaying || shouldAutoPlay;
           setPlaybackMode('auto');
           setAutoSwitchedNotice(
             `Phát hiện codec ${[data.videoCodec, data.audioCodec].filter(Boolean).join('/').toUpperCase()} — tự động bật chế độ giải mã tương thích.`
@@ -385,7 +425,8 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
       }
     }
 
-    if (shouldAutoPlay) {
+    if (shouldAutoPlay || pendingAutoPlayRef.current) {
+      pendingAutoPlayRef.current = false;
       setShouldAutoPlay(false);
       video.play().catch(() => {});
     }
@@ -433,18 +474,27 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
         >
           <video
             ref={videoRef}
-            key={`${movie.id}-${playbackMode}-${useDirectFallback ? 'direct' : 'proxy'}-${reloadNonce}`}
+            key={`${playbackMode}-${useDirectFallback ? 'direct' : 'proxy'}-${reloadNonce}`}
             src={effectiveSrc}
             poster={movie.posterUrl || undefined}
+            autoPlay={shouldAutoPlay}
             playsInline
             preload="metadata"
             onClick={togglePlay}
             onPlay={() => {
+              pendingAutoPlayRef.current = false;
               setIsPlaying(true);
               setIsBuffering(false);
             }}
             onWaiting={() => setIsBuffering(true)}
-            onCanPlay={() => setIsBuffering(false)}
+            onCanPlay={() => {
+              setIsBuffering(false);
+              if (pendingAutoPlayRef.current && videoRef.current?.paused) {
+                pendingAutoPlayRef.current = false;
+                setShouldAutoPlay(false);
+                videoRef.current.play().catch(() => {});
+              }
+            }}
             onPause={() => {
               setIsPlaying(false);
               if (duration > 0) {
@@ -455,12 +505,18 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
             onTimeUpdate={handleTimeUpdate}
             onEnded={() => {
               setIsPlaying(false);
-              if (nextMovie) onSelectMovie(nextMovie);
+              if (duration > 0) {
+                onSaveProgress(movie.id, 0, duration);
+              }
+              if (autoPlayNext && nextMovie) {
+                selectWithAutoPlay(nextMovie);
+              }
             }}
             onError={(e) => {
               setIsBuffering(false);
               // Automatically try FFmpeg transcoding before failing if available
               if (movie.source !== 'browser-file' && hasFfmpeg && playbackMode === 'direct') {
+                pendingAutoPlayRef.current = true;
                 setPlaybackMode('auto');
                 setAutoSwitchedNotice(
                   `Định dạng ${movie.ext} cần giải mã lại — đã tự động chuyển sang luồng FFmpeg tương thích.`
@@ -470,6 +526,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                 return;
               }
               if (movie.source !== 'browser-file' && hasFfmpeg && playbackMode === 'auto') {
+                pendingAutoPlayRef.current = true;
                 setPlaybackMode('full');
                 setAutoSwitchedNotice('Đang chuyển sang giải mã toàn phần (H.264/AAC) để đảm bảo tương thích...');
                 setShouldAutoPlay(true);
@@ -731,9 +788,9 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                 {prevMovie && (
                   <button
                     type="button"
-                    onClick={() => onSelectMovie(prevMovie)}
+                    onClick={() => selectWithAutoPlay(prevMovie)}
                     title={`Phim trước: ${prevMovie.name}`}
-                    className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                    className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     Trước
@@ -743,12 +800,29 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                 {nextMovie && (
                   <button
                     type="button"
-                    onClick={() => onSelectMovie(nextMovie)}
+                    onClick={() => selectWithAutoPlay(nextMovie)}
                     title={`Phim tiếp theo: ${nextMovie.name}`}
-                    className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     Tiếp
                     <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {playlist.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={toggleAutoPlayNext}
+                    title={autoPlayNext ? 'Đang bật: Tự động phát video tiếp theo' : 'Đang tắt: Tự động phát video tiếp theo'}
+                    aria-pressed={autoPlayNext}
+                    className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      autoPlayNext
+                        ? 'text-rose-400 hover:bg-white/10'
+                        : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <ListVideo className="w-3.5 h-3.5" />
+                    Tự phát
                   </button>
                 )}
 
