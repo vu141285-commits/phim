@@ -129,6 +129,39 @@ npm start`;
         </div>
       </div>
 
+      {/* Split Large Video Into Playable Parts */}
+      <div className="border border-zinc-800/90 bg-zinc-900/40 rounded-xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h3 className="text-sm font-semibold text-zinc-100">
+            Cách chia file video nặng (&gt; 100 MB / &gt; 2 GB) thành nhiều phần mà vẫn xem được
+          </h3>
+          <button
+            type="button"
+            onClick={() =>
+              copyText(
+                'ffmpeg-split',
+                'ffmpeg -i "ten-phim.mp4" -c copy -map 0:v? -map 0:a? -f segment -segment_time 300 -segment_start_number 1 -reset_timestamps 1 -movflags +faststart "ten-phim_part%03d.mp4"'
+              )
+            }
+            className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+          >
+            {copiedId === 'ffmpeg-split' ? (
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="w-3.5 h-3.5" />
+            )}
+            {copiedId === 'ffmpeg-split' ? 'Đã chép lệnh' : 'Chép lệnh FFmpeg'}
+          </button>
+        </div>
+        <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
+          Đừng dùng WinRAR/7zip cắt thành <code className="font-mono text-zinc-200">.001 / .002</code> vì trình duyệt không phát riêng được từng mảnh. Hãy cắt theo keyframe bằng <strong className="text-zinc-200">FFmpeg (<code className="font-mono">-c copy</code>)</strong> — chỉ mất vài giây, giữ nguyên 100% nét gốc, tạo ra các file <code className="font-mono text-zinc-200">_part001.mp4</code>, <code className="font-mono text-zinc-200">_part002.mp4</code> xem độc lập được và CineGit tự nối tiếp phát mượt qua tính năng <strong className="text-zinc-200">Tự phát</strong>:
+        </p>
+        <pre className="text-xs font-mono text-zinc-300 bg-zinc-950 border border-zinc-800/80 rounded-lg p-4 overflow-x-auto leading-relaxed">
+          {`# Cắt mỗi phần 5 phút (300 giây), giữ nguyên chất lượng gốc (-c copy):
+ffmpeg -i "ten-phim.mp4" -c copy -map 0:v? -map 0:a? -f segment -segment_time 300 -segment_start_number 1 -reset_timestamps 1 -movflags +faststart "ten-phim_part%03d.mp4"`}
+        </pre>
+      </div>
+
       {/* Windows 1-click Shortcut */}
       <div className="border border-zinc-800/90 bg-zinc-900/40 rounded-xl p-6 space-y-3">
         <h3 className="text-sm font-semibold text-zinc-100">

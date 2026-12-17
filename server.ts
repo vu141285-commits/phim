@@ -27,7 +27,7 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.env.MOVIES_DIR ? path.resolve(process.env.MOVIES_DIR) : process.cwd();
 const DEFAULT_GITHUB_SOURCE =
-  process.env.DEFAULT_GITHUB_SOURCE || 'https://github.com/vu141285-commits/phim/releases/tag/no';
+  process.env.DEFAULT_GITHUB_SOURCE || 'https://github.com/vu141285-commits/phim/releases';
 
 const VIDEO_EXTENSIONS = new Set([
   '.mp4',
@@ -54,9 +54,26 @@ const VIDEO_EXTENSIONS = new Set([
   '.ogv',
   '.ogg',
   '.mxf',
+  '.mp3',
+  '.m4a',
+  '.wav',
+  '.flac',
+  '.aac',
+  '.opus',
 ]);
 
-const NATIVE_BROWSER_EXTENSIONS = new Set(['.mp4', '.m4v', '.webm', '.ogv', '.ogg']);
+const NATIVE_BROWSER_EXTENSIONS = new Set([
+  '.mp4',
+  '.m4v',
+  '.webm',
+  '.ogv',
+  '.ogg',
+  '.mp3',
+  '.m4a',
+  '.wav',
+  '.flac',
+  '.opus',
+]);
 const SUBTITLE_EXTENSIONS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 
@@ -97,6 +114,12 @@ const MIME_MAP: Record<string, string> = {
   '.rm': 'application/vnd.rn-realmedia',
   '.divx': 'video/x-msvideo',
   '.mxf': 'application/mxf',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/ogg',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
@@ -533,10 +556,10 @@ async function startServer() {
     });
   });
 
-  // List all movies in same directory
+  // List all movies in same directory (numeric natural sort so part001 < part002 < part010)
   app.get('/api/movies', (_req: Request, res: Response) => {
     const movies = scanDirectoryMovies(ROOT_DIR).sort((a, b) =>
-      a.name.localeCompare(b.name, 'vi')
+      a.name.localeCompare(b.name, 'vi', { numeric: true, sensitivity: 'base' })
     );
     res.json({
       rootDir: ROOT_DIR,
@@ -822,6 +845,8 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const githubListCache = new Map<string, { payload: unknown; expiresAt: number }>();
+
   // Browse & stream videos from a public GitHub repository folder OR GitHub Releases tag
   app.get('/api/github', async (req: Request, res: Response) => {
     const repoInput =
@@ -894,6 +919,19 @@ async function startServer() {
       headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
     }
 
+    const listCacheKey = `${activeSession?.user?.login || 'anon'}::${owner}/${repo}::${releaseTag || (isReleasesRoot ? 'releases' : branch)}::${folderPath}`;
+    const cachedList = githubListCache.get(listCacheKey);
+    if (cachedList && cachedList.expiresAt > Date.now()) {
+      res.json(cachedList.payload);
+      return;
+    }
+
+    const sendGitHubPayload = (payload: unknown) => {
+      if (githubListCache.size > 100) githubListCache.clear();
+      githubListCache.set(listCacheKey, { payload, expiresAt: Date.now() + 90 * 1000 });
+      res.json(payload);
+    };
+
     const mapAssetsToVideos = (
       assets: Array<{ name: string; size?: number; browser_download_url?: string }>,
       tagLabel: string
@@ -964,45 +1002,174 @@ async function startServer() {
           nativePlayable: NATIVE_BROWSER_EXTENSIONS.has(ext),
         });
       }
+      videos.sort((a, b) =>
+        a.name.localeCompare(b.name, 'vi', { numeric: true, sensitivity: 'base' })
+      );
       return videos;
+    };
+
+    const scrapePublicTagAssets = async (tagLabel: string) => {
+      const expUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/expanded_assets/${encodeURIComponent(tagLabel)}`;
+      const expRes = await fetch(expUrl, {
+        headers: { 'User-Agent': 'CineGit-Movie-Server' },
+      });
+      if (!expRes.ok) {
+        return { ok: false as const, status: expRes.status, assets: [] as Array<{ name: string; size?: number; browser_download_url?: string }> };
+      }
+      const expHtml = await expRes.text();
+      const escapedOwner = owner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedRepo = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const assetRegex = new RegExp(`\\/${escapedOwner}\\/${escapedRepo}\\/releases\\/download\\/[^"'<>\\s]+`, 'gi');
+      const hrefs = [...new Set([...expHtml.matchAll(assetRegex)].map((m) => m[0]))];
+      const assets = hrefs.map((href) => {
+        const rawName = href.split('/').pop() || 'video.mp4';
+        let decodedName = rawName;
+        try {
+          decodedName = decodeURIComponent(rawName);
+        } catch {
+          // keep raw
+        }
+        return {
+          name: decodedName,
+          size: 0,
+          browser_download_url: `https://github.com${href}`,
+        };
+      });
+      return { ok: true as const, status: 200, assets };
+    };
+
+    const scrapePublicReleasesFallback = async (preferredTag?: string) => {
+      if (preferredTag) {
+        const single = await scrapePublicTagAssets(preferredTag);
+        if (single.ok && single.assets.length > 0) {
+          const videos = mapAssetsToVideos(single.assets, preferredTag);
+          return {
+            ok: true as const,
+            status: 200,
+            payload: {
+              mode: 'release',
+              owner,
+              repo,
+              branch: preferredTag,
+              tag: preferredTag,
+              releaseName: preferredTag,
+              path: `releases/tag/${preferredTag}`,
+              dirs: [],
+              videos,
+            },
+          };
+        }
+      }
+
+      const rootUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`;
+      const rootRes = await fetch(rootUrl, {
+        headers: { 'User-Agent': 'CineGit-Movie-Server' },
+      });
+      if (!rootRes.ok) {
+        return { ok: false as const, status: rootRes.status, payload: null };
+      }
+      const rootHtml = await rootRes.text();
+      const escapedOwner = owner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedRepo = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const tagRegex = new RegExp(`\\/${escapedOwner}\\/${escapedRepo}\\/releases\\/tag\\/([^"'<>?/#\\s]+)`, 'gi');
+      const tags = [...new Set([...rootHtml.matchAll(tagRegex)].map((m) => decodeURIComponent(m[1])))].slice(0, 10);
+
+      const dirs: Array<{ name: string; path: string; tag?: string }> = [];
+      const allVideos: ReturnType<typeof mapAssetsToVideos> = [];
+      for (const t of tags) {
+        const resAssets = await scrapePublicTagAssets(t);
+        if (!resAssets.ok) continue;
+        const vids = mapAssetsToVideos(resAssets.assets, t);
+        dirs.push({
+          name: `Release: ${t} (${vids.length} tệp)`,
+          path: `releases/tag/${t}`,
+          tag: t,
+        });
+        allVideos.push(...vids);
+      }
+      return {
+        ok: true as const,
+        status: 200,
+        payload: {
+          mode: 'releases-list',
+          owner,
+          repo,
+          branch: 'releases',
+          path: 'releases',
+          dirs,
+          videos: allVideos,
+        },
+      };
     };
 
     try {
       if (releaseTag) {
         const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(releaseTag)}`;
         const ghRes = await fetch(apiUrl, { headers });
-        if (!ghRes.ok) {
-          res.status(ghRes.status).json({
-            error:
-              ghRes.status === 404
-                ? `Không tìm thấy release tag "${releaseTag}" trong kho ${owner}/${repo}.`
-                : `GitHub API trả về lỗi (${ghRes.status}).`,
+        if (ghRes.ok) {
+          const releaseData = await ghRes.json();
+          const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
+          const videos = mapAssetsToVideos(assets, releaseTag);
+          sendGitHubPayload({
+            mode: 'release',
+            owner,
+            repo,
+            branch: releaseTag,
+            tag: releaseTag,
+            releaseName: releaseData.name || releaseTag,
+            path: `releases/tag/${releaseTag}`,
+            dirs: [],
+            videos,
           });
           return;
         }
-        const releaseData = await ghRes.json();
-        const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
-        const videos = mapAssetsToVideos(assets, releaseTag);
-        res.json({
-          mode: 'release',
-          owner,
-          repo,
-          branch: releaseTag,
-          tag: releaseTag,
-          releaseName: releaseData.name || releaseTag,
-          path: `releases/tag/${releaseTag}`,
-          dirs: [],
-          videos,
-        });
-        return;
+        if (ghRes.status === 403) {
+          const fb = await scrapePublicReleasesFallback(releaseTag);
+          if (fb.ok && fb.payload) {
+            sendGitHubPayload(fb.payload);
+            return;
+          }
+          res.status(fb.status).json({
+            error:
+              fb.status === 404
+                ? `Không tìm thấy kho ${owner}/${repo} hoặc kho đang đặt Riêng tư (Private). Hãy kiểm tra lại tên kho, chuyển sang Công khai (Public), hoặc bấm "Đăng nhập GitHub" ở trên nếu đây là kho Private của bạn.`
+                : `GitHub API đang tạm giới hạn lượt truy cập từ IP máy chủ (${ghRes.status}). Bấm "Đăng nhập GitHub" để tăng giới hạn hoặc thử lại sau ít phút.`,
+          });
+          return;
+        }
+        if (ghRes.status !== 404) {
+          res.status(ghRes.status).json({
+            error: `GitHub API trả về lỗi (${ghRes.status}).`,
+          });
+          return;
+        }
+        // If the requested release tag was deleted/renamed, fall back to listing all releases in the repo
       }
 
-      if (isReleasesRoot) {
+      if (isReleasesRoot || releaseTag) {
         const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`;
         const ghRes = await fetch(apiUrl, { headers });
         if (!ghRes.ok) {
+          if (ghRes.status === 403) {
+            const fb = await scrapePublicReleasesFallback();
+            if (fb.ok && fb.payload && (fb.payload.dirs.length > 0 || fb.payload.videos.length > 0)) {
+              sendGitHubPayload(fb.payload);
+              return;
+            }
+            if (fb.status === 404) {
+              res.status(404).json({
+                error: `Không tìm thấy kho ${owner}/${repo} hoặc kho đang đặt Riêng tư (Private). Hãy kiểm tra lại tên kho, chuyển sang Công khai (Public), hoặc bấm "Đăng nhập GitHub" ở trên nếu đây là kho Private của bạn.`,
+              });
+              return;
+            }
+          }
           res.status(ghRes.status).json({
-            error: `Không thể lấy danh sách Releases từ ${owner}/${repo} (${ghRes.status}).`,
+            error:
+              ghRes.status === 404
+                ? `Không tìm thấy kho ${owner}/${repo} hoặc kho đang đặt Riêng tư (Private). Hãy kiểm tra lại tên kho, chuyển sang Công khai (Public), hoặc bấm "Đăng nhập GitHub" ở trên nếu đây là kho Private của bạn.`
+                : ghRes.status === 403
+                ? `GitHub API đang tạm giới hạn lượt truy cập ẩn danh (403). Bấm "Đăng nhập GitHub" ở trên để đọc không giới hạn.`
+                : `Không thể lấy danh sách Releases từ ${owner}/${repo} (${ghRes.status}).`,
           });
           return;
         }
@@ -1016,7 +1183,7 @@ async function startServer() {
             const relAssets = Array.isArray(rel.assets) ? rel.assets : [];
             const vids = mapAssetsToVideos(relAssets, rel.tag_name);
             dirs.push({
-              name: `Release: ${rel.name || rel.tag_name} (${vids.length} phim)`,
+              name: `Release: ${rel.name || rel.tag_name} (${vids.length} tệp)`,
               path: `releases/tag/${rel.tag_name}`,
               tag: rel.tag_name,
             });
@@ -1024,16 +1191,19 @@ async function startServer() {
           }
         }
 
-        res.json({
-          mode: 'releases-list',
-          owner,
-          repo,
-          branch: 'releases',
-          path: 'releases',
-          dirs,
-          videos: allVideos,
-        });
-        return;
+        if (dirs.length > 0 || allVideos.length > 0) {
+          sendGitHubPayload({
+            mode: 'releases-list',
+            owner,
+            repo,
+            branch: 'releases',
+            path: 'releases',
+            dirs,
+            videos: allVideos,
+          });
+          return;
+        }
+        // No releases yet — fall through to scan repo contents
       }
 
       const apiPath = folderPath ? `/${folderPath.replace(/^\/+|\/+$/g, '')}` : '';
@@ -1046,7 +1216,9 @@ async function startServer() {
         res.status(ghRes.status).json({
           error:
             ghRes.status === 404
-              ? 'Không tìm thấy kho GitHub hoặc thư mục này (kiểm tra lại tên repo/nhánh).'
+              ? `Không tìm thấy kho ${owner}/${repo}${folderPath ? `/${folderPath}` : ''} hoặc kho đang đặt Riêng tư (Private). Hãy kiểm tra lại tên kho/nhánh, chuyển sang Công khai (Public), hoặc bấm "Đăng nhập GitHub" ở trên.`
+              : ghRes.status === 403
+              ? `GitHub API đang tạm giới hạn lượt truy cập ẩn danh (403). Bấm "Đăng nhập GitHub" ở trên để đọc không giới hạn.`
               : `GitHub API trả về lỗi (${ghRes.status}).`,
           detail: errBody.slice(0, 200),
         });
@@ -1129,7 +1301,11 @@ async function startServer() {
         });
       }
 
-      res.json({
+      videos.sort((a, b) =>
+        a.name.localeCompare(b.name, 'vi', { numeric: true, sensitivity: 'base' })
+      );
+
+      sendGitHubPayload({
         mode: 'contents',
         owner,
         repo,
@@ -1151,6 +1327,7 @@ async function startServer() {
       const u = new URL(targetUrl);
       if (u.protocol !== 'https:') return false;
       if (u.hostname === 'raw.githubusercontent.com') return true;
+      if (u.hostname === 'media.githubusercontent.com') return true;
       if (u.hostname === 'release-assets.githubusercontent.com') return true;
       if (u.hostname === 'objects.githubusercontent.com') return true;
       if (u.hostname === 'github.com' && u.pathname.includes('/releases/download/')) return true;
@@ -1160,10 +1337,25 @@ async function startServer() {
     }
   }
 
-  async function resolveGitHubDownloadUrl(rawUrl: string, bypassCache = false): Promise<string> {
+  function toGitHubLfsMediaUrl(rawUrl: string): string | null {
+    try {
+      const u = new URL(rawUrl);
+      if (u.hostname !== 'raw.githubusercontent.com') return null;
+      return `https://media.githubusercontent.com/media${u.pathname}`;
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveGitHubDownloadUrl(
+    rawUrl: string,
+    bypassCache = false,
+    userToken?: string
+  ): Promise<string> {
     const now = Date.now();
+    const cacheKey = userToken ? `${rawUrl}::auth` : rawUrl;
     if (!bypassCache) {
-      const cached = releaseRedirectCache.get(rawUrl);
+      const cached = releaseRedirectCache.get(cacheKey);
       if (cached && cached.expiresAt > now) {
         return cached.resolvedUrl;
       }
@@ -1173,8 +1365,9 @@ async function startServer() {
       const probeHeaders: Record<string, string> = {
         'User-Agent': 'CineGit-Movie-Server',
       };
-      if (process.env.GITHUB_TOKEN) {
-        probeHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+      const token = userToken || process.env.GITHUB_TOKEN;
+      if (token) {
+        probeHeaders.Authorization = `Bearer ${token}`;
       }
       const probeRes = await fetch(rawUrl, {
         method: 'GET',
@@ -1184,9 +1377,9 @@ async function startServer() {
       const loc = probeRes.headers.get('location');
       await probeRes.body?.cancel().catch(() => {});
       if (loc && (loc.startsWith('https://') || loc.startsWith('http://'))) {
-        releaseRedirectCache.set(rawUrl, {
+        releaseRedirectCache.set(cacheKey, {
           resolvedUrl: loc,
-          expiresAt: now + 10 * 60 * 1000,
+          expiresAt: now + 2 * 60 * 1000,
         });
         return loc;
       }
@@ -1194,7 +1387,7 @@ async function startServer() {
     return rawUrl;
   }
 
-  // Proxy GitHub video stream with capped 6MB Range 206 chunks
+  // Proxy GitHub video stream with capped 6MB Range 206 chunks and Git LFS auto-resolution
   app.get('/api/github/stream', async (req: Request, res: Response) => {
     const targetUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const filename = typeof req.query.filename === 'string' ? req.query.filename : 'video.mp4';
@@ -1209,8 +1402,8 @@ async function startServer() {
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
     const MAX_PROXY_CHUNK = 6 * 1024 * 1024;
-    let effectiveRange = `bytes=0-${MAX_PROXY_CHUNK - 1}`;
-    if (rangeHeader) {
+    let effectiveRange = req.method === 'HEAD' ? 'bytes=0-0' : `bytes=0-${MAX_PROXY_CHUNK - 1}`;
+    if (rangeHeader && req.method !== 'HEAD') {
       const m = rangeHeader.match(/bytes=(\d+)-(\d*)/i);
       if (m) {
         const start = parseInt(m[1], 10);
@@ -1231,12 +1424,19 @@ async function startServer() {
       abortCtrl.abort();
     });
 
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const activeSession = getSession(sid);
+    const authToken = activeSession?.accessToken || process.env.GITHUB_TOKEN;
+
     try {
-      let directUrl = await resolveGitHubDownloadUrl(targetUrl, false);
+      let directUrl = await resolveGitHubDownloadUrl(targetUrl, false, activeSession?.accessToken);
       const fetchHeaders: Record<string, string> = {
         'User-Agent': 'CineGit-Movie-Server',
         Range: effectiveRange,
       };
+      if (authToken && directUrl.startsWith('https://raw.githubusercontent.com/')) {
+        fetchHeaders.Authorization = `Bearer ${authToken}`;
+      }
 
       let upstream = await fetch(directUrl, {
         headers: fetchHeaders,
@@ -1244,9 +1444,9 @@ async function startServer() {
         signal: abortCtrl.signal,
       });
 
-      if ((upstream.status === 403 || upstream.status === 410) && directUrl !== targetUrl) {
+      if ((upstream.status === 401 || upstream.status === 403 || upstream.status === 404 || upstream.status === 410) && directUrl !== targetUrl) {
         await upstream.body?.cancel().catch(() => {});
-        directUrl = await resolveGitHubDownloadUrl(targetUrl, true);
+        directUrl = await resolveGitHubDownloadUrl(targetUrl, true, activeSession?.accessToken);
         upstream = await fetch(directUrl, {
           headers: fetchHeaders,
           redirect: 'follow',
@@ -1254,11 +1454,59 @@ async function startServer() {
         });
       }
 
+      // Auto-detect Git LFS pointer stored at raw.githubusercontent.com and transparently switch to media.githubusercontent.com
+      const upstreamLen = Number(upstream.headers.get('content-length') || 0);
+      if (
+        upstream.ok &&
+        targetUrl.startsWith('https://raw.githubusercontent.com/') &&
+        upstreamLen > 0 &&
+        upstreamLen < 512 &&
+        req.method !== 'HEAD'
+      ) {
+        const probeText = await upstream.text();
+        if (probeText.startsWith('version https://git-lfs.github.com/spec/v1')) {
+          const mediaUrl = toGitHubLfsMediaUrl(targetUrl);
+          if (mediaUrl) {
+            directUrl = mediaUrl;
+            upstream = await fetch(directUrl, {
+              headers: fetchHeaders,
+              redirect: 'follow',
+              signal: abortCtrl.signal,
+            });
+          }
+        } else {
+          res.writeHead(rangeHeader ? upstream.status : 200, {
+            'Content-Type': contentType,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(Buffer.byteLength(probeText)),
+            'Cache-Control': 'no-cache',
+          });
+          res.end(probeText);
+          return;
+        }
+      }
+
       if (!upstream.ok && upstream.status !== 206) {
         await upstream.body?.cancel().catch(() => {});
         if (!res.headersSent) {
           res.status(upstream.status).json({ error: `Không thể phát stream từ GitHub (${upstream.status}).` });
         }
+        return;
+      }
+
+      const contentRange = upstream.headers.get('content-range');
+      if (req.method === 'HEAD') {
+        await upstream.body?.cancel().catch(() => {});
+        const totalMatch = contentRange?.match(/\/(\d+)$/);
+        const totalSize = totalMatch ? totalMatch[1] : upstream.headers.get('content-length');
+        const headHeaders: Record<string, string> = {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-cache',
+        };
+        if (totalSize) headHeaders['Content-Length'] = totalSize;
+        res.writeHead(200, headHeaders);
+        res.end();
         return;
       }
 
@@ -1270,13 +1518,11 @@ async function startServer() {
 
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) outHeaders['Content-Length'] = contentLength;
-
-      const contentRange = upstream.headers.get('content-range');
       if (contentRange) outHeaders['Content-Range'] = contentRange;
 
       res.writeHead(upstream.status, outHeaders);
 
-      if (req.method === 'HEAD' || !upstream.body || clientClosed) {
+      if (!upstream.body || clientClosed) {
         await upstream.body?.cancel().catch(() => {});
         res.end();
         return;
@@ -1400,7 +1646,7 @@ async function startServer() {
     const duration = Number(parsed.format?.duration || 0) || 0;
 
     const browserVideoSafe =
-      vCodec === 'h264' || vCodec === 'vp8' || vCodec === 'vp9' || vCodec === 'av1';
+      vCodec === 'h264' || vCodec === 'vp8' || vCodec === 'vp9';
     const browserAudioSafe =
       !aCodec || aCodec === 'aac' || aCodec === 'mp3' || aCodec === 'opus' || aCodec === 'vorbis';
     const canCopyVideo = vCodec === 'h264' && (!pixFmt || pixFmt === 'yuv420p');
@@ -1443,7 +1689,13 @@ async function startServer() {
           res.status(400).json({ error: 'URL GitHub không hợp lệ.' });
           return;
         }
-        const directUrl = await resolveGitHubDownloadUrl(githubUrl, false);
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const activeSession = getSession(sid);
+        const directUrl = await resolveGitHubDownloadUrl(
+          githubUrl,
+          false,
+          activeSession?.accessToken
+        );
         const filename = typeof req.query.filename === 'string' ? req.query.filename : 'video.mp4';
         const meta = await runFfprobe(directUrl, path.extname(filename));
         res.json(meta);
@@ -1496,7 +1748,13 @@ async function startServer() {
           res.status(400).json({ error: 'URL GitHub không hợp lệ.' });
           return;
         }
-        inputTarget = await resolveGitHubDownloadUrl(githubUrl, false);
+        const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+        const activeSession = getSession(sid);
+        inputTarget = await resolveGitHubDownloadUrl(
+          githubUrl,
+          false,
+          activeSession?.accessToken
+        );
         isRemote = true;
         const filename = typeof req.query.filename === 'string' ? req.query.filename : 'video.mp4';
         ext = path.extname(filename).toLowerCase();
@@ -1506,91 +1764,168 @@ async function startServer() {
       }
 
       let canCopyVideo = false;
+      let hasVideoTrack = true;
       if (mode !== 'full') {
         try {
           const meta = await runFfprobe(inputTarget, ext);
           canCopyVideo = meta.canCopyVideo;
+          hasVideoTrack = Boolean(meta.videoCodec);
         } catch {
           canCopyVideo = false;
         }
       }
 
-      const ffArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
-      if (isRemote) {
-        ffArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2');
-      }
-      if (startSec > 0) {
-        ffArgs.push('-ss', startSec.toFixed(2));
-      }
-      ffArgs.push('-i', inputTarget);
+      const useWebmStream = !canCopyVideo || mode === 'full';
+      const outContentType = useWebmStream ? 'video/webm' : 'video/mp4';
 
-      if (canCopyVideo) {
-        ffArgs.push('-c:v', 'copy');
-      } else {
-        ffArgs.push(
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-tune',
-          'zerolatency',
-          '-pix_fmt',
-          'yuv420p',
-          '-crf',
-          '23',
-          '-vf',
-          "scale='min(1920,iw)':-2"
-        );
-      }
-
-      ffArgs.push(
-        '-c:a',
-        'aac',
-        '-b:a',
-        '160k',
-        '-ac',
-        '2',
-        '-sn',
-        '-f',
-        'mp4',
-        '-movflags',
-        'frag_keyframe+empty_moov+default_base_moof',
-        '-reset_timestamps',
-        '1',
-        'pipe:1'
-      );
-
-      res.writeHead(200, {
-        'Content-Type': 'video/mp4',
-        'Cache-Control': 'no-store',
-      });
-
-      const child = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-      let stderrBuf = '';
-
-      child.stderr.on('data', (d: Buffer) => {
-        if (stderrBuf.length < 2000) stderrBuf += d.toString('utf8');
-      });
-
-      child.stdout.pipe(res);
-
-      res.on('close', () => {
-        if (!child.killed) {
-          child.kill('SIGKILL');
+      const spawnTranscode = (target: string, allowRetry: boolean) => {
+        const ffArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+        if (isRemote) {
+          ffArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2');
         }
-      });
-
-      child.on('error', () => {
-        if (!res.headersSent) res.status(500).end();
-        else res.end();
-      });
-
-      child.on('close', (code) => {
-        if (code && code !== 0 && stderrBuf) {
-          console.warn('FFmpeg transcode exited:', code, stderrBuf.trim());
+        if (startSec > 0) {
+          ffArgs.push('-ss', startSec.toFixed(2));
         }
-        if (!res.writableEnded) res.end();
-      });
+        ffArgs.push('-i', target);
+
+        if (useWebmStream) {
+          if (hasVideoTrack) {
+            ffArgs.push(
+              '-c:v',
+              'libvpx',
+              '-deadline',
+              'realtime',
+              '-cpu-used',
+              '8',
+              '-qmin',
+              '4',
+              '-qmax',
+              '42',
+              '-b:v',
+              '2200k',
+              '-vf',
+              "scale='min(1280,iw)':-2"
+            );
+          } else {
+            ffArgs.push('-vn');
+          }
+          ffArgs.push(
+            '-c:a',
+            'libopus',
+            '-b:a',
+            '128k',
+            '-ac',
+            '2',
+            '-sn',
+            '-f',
+            'webm',
+            'pipe:1'
+          );
+        } else {
+          ffArgs.push(
+            '-c:v',
+            'copy',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '160k',
+            '-ac',
+            '2',
+            '-sn',
+            '-f',
+            'mp4',
+            '-movflags',
+            'frag_keyframe+empty_moov+default_base_moof',
+            '-reset_timestamps',
+            '1',
+            'pipe:1'
+          );
+        }
+
+        const child = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stderrBuf = '';
+        let wroteBytes = false;
+        let clientGone = false;
+
+        const onReqClose = () => {
+          clientGone = true;
+          if (!child.killed) {
+            child.kill('SIGKILL');
+          }
+        };
+        res.once('close', onReqClose);
+
+        child.stderr.on('data', (d: Buffer) => {
+          if (stderrBuf.length < 2000) stderrBuf += d.toString('utf8');
+        });
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          if (clientGone) return;
+          if (!wroteBytes) {
+            wroteBytes = true;
+            if (!res.headersSent) {
+              res.writeHead(200, {
+                'Content-Type': outContentType,
+                'Accept-Ranges': 'none',
+                'Cache-Control': 'no-store',
+              });
+            }
+          }
+          const ok = res.write(chunk);
+          if (!ok) {
+            child.stdout.pause();
+            res.once('drain', () => {
+              if (!clientGone) child.stdout.resume();
+            });
+          }
+        });
+
+        child.on('error', () => {
+          res.removeListener('close', onReqClose);
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Không thể chạy FFmpeg.' });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+
+        child.on('close', async (code) => {
+          res.removeListener('close', onReqClose);
+          if (clientGone) return;
+
+          if (!wroteBytes && allowRetry && githubUrl) {
+            try {
+              const lfsUrl = toGitHubLfsMediaUrl(githubUrl);
+              const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+              const sess = getSession(sid);
+              const refreshed =
+                lfsUrl && target !== lfsUrl
+                  ? lfsUrl
+                  : await resolveGitHubDownloadUrl(githubUrl, true, sess?.accessToken);
+              if (refreshed && refreshed !== target) {
+                spawnTranscode(refreshed, false);
+                return;
+              }
+            } catch {
+              // Fall through to error response
+            }
+          }
+
+          if (!wroteBytes && !res.headersSent) {
+            res.status(502).json({
+              error: stderrBuf.trim() || 'Không thể mở nguồn video để giải mã.',
+            });
+            return;
+          }
+
+          if (code && code !== 0 && stderrBuf) {
+            console.warn('FFmpeg transcode exited:', code, stderrBuf.trim());
+          }
+          if (!res.writableEnded) res.end();
+        });
+      };
+
+      spawnTranscode(inputTarget, true);
     } catch {
       if (!res.headersSent) {
         res.status(500).json({ error: 'Không thể khởi tạo luồng giải mã FFmpeg.' });
@@ -1829,6 +2164,184 @@ async function startServer() {
       });
     } catch {
       res.status(502).json({ error: 'Lỗi kết nối khi đẩy file phim lên GitHub Releases.' });
+    }
+  });
+
+  // Losslessly split a local video into standalone playable segments via FFmpeg (-c copy)
+  app.post('/api/split-video', async (req: Request, res: Response) => {
+    if (!HAS_FFMPEG || !HAS_FFPROBE) {
+      res.status(501).json({
+        error: 'Server chưa cài FFmpeg/FFprobe nên chưa thể tự động chia nhỏ video.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      file?: string;
+      mode?: 'size' | 'time';
+      maxPartMb?: number;
+      segmentMinutes?: number;
+    };
+
+    const relPath = typeof body.file === 'string' ? body.file.trim() : '';
+    const resolved = resolveSafePath(relPath);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Không tìm thấy file video trên server để chia nhỏ.' });
+      return;
+    }
+
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      res.status(400).json({ error: 'Đường dẫn không phải file hợp lệ.' });
+      return;
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    if (!VIDEO_EXTENSIONS.has(ext)) {
+      res.status(400).json({ error: 'Định dạng file không phải video được hỗ trợ.' });
+      return;
+    }
+
+    const mode = body.mode === 'time' ? 'time' : 'size';
+    const maxPartMb =
+      typeof body.maxPartMb === 'number' && Number.isFinite(body.maxPartMb)
+        ? Math.min(1950, Math.max(5, body.maxPartMb))
+        : 90;
+    const segmentMinutes =
+      typeof body.segmentMinutes === 'number' && Number.isFinite(body.segmentMinutes)
+        ? Math.min(180, Math.max(1, body.segmentMinutes))
+        : 10;
+
+    try {
+      const durationOut = await new Promise<string>((resolveOut, rejectOut) => {
+        execFile(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-show_entries',
+            'format=duration',
+            '-of',
+            'default=noprint_wrappers=1:nokey=1',
+            resolved,
+          ],
+          { timeout: 15000 },
+          (err, stdout) => {
+            if (err) rejectOut(err);
+            else resolveOut(stdout.trim());
+          }
+        );
+      });
+
+      const totalDuration = parseFloat(durationOut) || 0;
+      if (totalDuration <= 5) {
+        res.status(400).json({ error: 'Video quá ngắn (dưới 5 giây) để chia nhỏ.' });
+        return;
+      }
+
+      let segmentSeconds = Math.round(segmentMinutes * 60);
+      if (mode === 'size') {
+        const targetBytes = maxPartMb * 1024 * 1024;
+        if (stat.size <= targetBytes) {
+          res.status(400).json({
+            error: `File hiện tại (${Math.ceil(stat.size / (1024 * 1024))} MB) đã nhỏ hơn mức ${maxPartMb} MB. Hãy chọn mức dung lượng nhỏ hơn hoặc chuyển sang chia theo số phút.`,
+          });
+          return;
+        }
+        const bytesPerSecond = stat.size / totalDuration;
+        const safeTargetBytes = targetBytes * 0.88;
+        segmentSeconds = Math.max(10, Math.floor(safeTargetBytes / Math.max(1, bytesPerSecond)));
+      }
+
+      if (segmentSeconds >= totalDuration) {
+        segmentSeconds = Math.max(5, Math.floor(totalDuration / 2));
+      }
+
+      const rawStem = path.basename(resolved, ext);
+      const safeStem = sanitizeFilename(rawStem).replace(/\.[^.]+$/, '') || 'video';
+      const parentDir = path.dirname(resolved);
+      const outDir = path.resolve(parentDir, `${safeStem}_parts`);
+      if (outDir !== ROOT_DIR && !outDir.startsWith(ROOT_DIR + path.sep)) {
+        res.status(403).json({ error: 'Thư mục đích không hợp lệ.' });
+        return;
+      }
+      fs.mkdirSync(outDir, { recursive: true });
+
+      const outExt = ['.mp4', '.m4v', '.mov'].includes(ext)
+        ? '.mp4'
+        : ext === '.webm'
+        ? '.webm'
+        : '.mkv';
+      const outputPattern = path.join(outDir, `${safeStem}_part%03d${outExt}`);
+
+      const ffArgs: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-i',
+        resolved,
+        '-map',
+        '0:v?',
+        '-map',
+        '0:a?',
+        '-c',
+        'copy',
+        '-f',
+        'segment',
+        '-segment_time',
+        String(segmentSeconds),
+        '-segment_start_number',
+        '1',
+        '-reset_timestamps',
+        '1',
+      ];
+      if (outExt === '.mp4') {
+        ffArgs.push('-segment_format_options', 'movflags=+faststart');
+      }
+      ffArgs.push(outputPattern);
+
+      await new Promise<void>((resolveRun, rejectRun) => {
+        execFile('ffmpeg', ffArgs, { timeout: 10 * 60 * 1000 }, (err, _stdout, stderr) => {
+          if (err) {
+            rejectRun(new Error(stderr || err.message));
+          } else {
+            resolveRun();
+          }
+        });
+      });
+
+      const generated = fs
+        .readdirSync(outDir)
+        .filter((f) => f.startsWith(`${safeStem}_part`) && f.endsWith(outExt))
+        .sort((a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' }))
+        .map((f) => {
+          const full = path.join(outDir, f);
+          const fStat = fs.statSync(full);
+          return {
+            name: f,
+            relativePath: path.relative(ROOT_DIR, full).split(path.sep).join('/'),
+            size: fStat.size,
+          };
+        });
+
+      if (generated.length === 0) {
+        res.status(500).json({ error: 'Không tạo được file chia nhỏ từ video nguồn.' });
+        return;
+      }
+
+      const folderRel = path.relative(ROOT_DIR, outDir).split(path.sep).join('/');
+      res.json({
+        ok: true,
+        folder: folderRel,
+        segmentSeconds,
+        partCount: generated.length,
+        parts: generated,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi khi chia nhỏ video bằng FFmpeg.',
+      });
     }
   });
 

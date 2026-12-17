@@ -7,6 +7,7 @@ import {
   List,
   Play,
   RefreshCw,
+  Scissors,
   Search,
   Trash2,
   Upload,
@@ -17,6 +18,7 @@ import { VideoTheater } from './components/VideoTheater';
 import { GitHubSourcePanel } from './components/GitHubSourcePanel';
 import { GitDeployGuide } from './components/GitDeployGuide';
 import { AuthModal } from './components/AuthModal';
+import { SplitVideoModal } from './components/SplitVideoModal';
 import {
   auth,
   ensureUserProfile,
@@ -31,17 +33,18 @@ type ViewMode = 'grid' | 'list';
 
 const PROGRESS_STORAGE_KEY = 'cinegit_watch_progress_v1';
 const GITHUB_SOURCE_STORAGE_KEY = 'cinegit_active_github_source_v1';
-const DEFAULT_GITHUB_RELEASE_URL = 'https://github.com/vu141285-commits/phim/releases/tag/no';
+const DEFAULT_GITHUB_RELEASE_URL = 'https://github.com/vu141285-commits/phim/releases';
+const LEGACY_REMOVED_RELEASE_URL = 'https://github.com/vu141285-commits/phim/releases/tag/no';
 const HERO_BACKDROP_SRC = '/src/assets/images/cinema_theater_backdrop_1796931583541.jpg';
 const DEFAULT_POSTER_SRC = '/src/assets/images/poster_default_reel_1796931584457.jpg';
 
 const VIDEO_INPUT_ACCEPT =
-  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.vtt,.srt,.ass,.ssa,.jpg,.jpeg,.png,.webp';
+  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.mp3,.m4a,.wav,.flac,.aac,.opus,.vtt,.srt,.ass,.ssa,.jpg,.jpeg,.png,.webp';
 const INSTANT_OPEN_ACCEPT =
-  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.vtt,.srt,.ass,.ssa';
+  '.mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.mp3,.m4a,.wav,.flac,.aac,.opus,.vtt,.srt,.ass,.ssa';
 const ALL_VIDEO_FILE_REGEX =
-  /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|ts|m2ts|mts|vob|3gp|3g2|mpg|mpeg|rmvb|rm|asf|divx|f4v|ogv|ogg|mxf)$/i;
-const NATIVE_VIDEO_FILE_REGEX = /\.(mp4|m4v|webm|ogv|ogg)$/i;
+  /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|ts|m2ts|mts|vob|3gp|3g2|mpg|mpeg|rmvb|rm|asf|divx|f4v|ogv|ogg|mxf|mp3|m4a|wav|flac|aac|opus)$/i;
+const NATIVE_VIDEO_FILE_REGEX = /\.(mp4|m4v|webm|ogv|ogg|mp3|m4a|wav|flac|aac|opus)$/i;
 
 function mapLocalMovie(m: LocalMovieApi, hasFfmpeg: boolean): PlayableMovie {
   const thumbUrl = m.posterPath
@@ -84,7 +87,14 @@ export default function App() {
   const [browserMovies, setBrowserMovies] = useState<PlayableMovie[]>([]);
   const [githubSourceUrl, setGithubSourceUrl] = useState<string>(() => {
     try {
-      return localStorage.getItem(GITHUB_SOURCE_STORAGE_KEY) || DEFAULT_GITHUB_RELEASE_URL;
+      const saved = localStorage.getItem(GITHUB_SOURCE_STORAGE_KEY);
+      if (!saved || saved === LEGACY_REMOVED_RELEASE_URL) {
+        if (saved === LEGACY_REMOVED_RELEASE_URL) {
+          localStorage.setItem(GITHUB_SOURCE_STORAGE_KEY, DEFAULT_GITHUB_RELEASE_URL);
+        }
+        return DEFAULT_GITHUB_RELEASE_URL;
+      }
+      return saved;
     } catch {
       return DEFAULT_GITHUB_RELEASE_URL;
     }
@@ -116,6 +126,8 @@ export default function App() {
   });
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [splitTargetMovie, setSplitTargetMovie] = useState<PlayableMovie | null>(null);
 
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const instantOpenRef = useRef<HTMLInputElement>(null);
@@ -130,7 +142,9 @@ export default function App() {
     try {
       const [localRes, ghRes] = await Promise.all([
         fetch('/api/movies'),
-        ghUrl ? fetch(`/api/github?repo=${encodeURIComponent(ghUrl)}`) : Promise.resolve(null),
+        ghUrl
+          ? fetch(`/api/github?repo=${encodeURIComponent(ghUrl)}`, { credentials: 'include' })
+          : Promise.resolve(null),
       ]);
 
       if (!localRes.ok) {
@@ -325,7 +339,7 @@ export default function App() {
     chunkIndex: number,
     totalChunks: number,
     onProgressBytes: (loadedBytes: number) => void
-  ): Promise<void> => {
+  ): Promise<{ relativePath?: string }> => {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/upload-chunk');
@@ -342,7 +356,12 @@ export default function App() {
 
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
-          resolve();
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { relativePath?: string };
+            resolve(parsed);
+          } catch {
+            resolve({});
+          }
         } else {
           try {
             const errJson = JSON.parse(xhr.responseText);
@@ -358,22 +377,28 @@ export default function App() {
     });
   };
 
-  const uploadSingleFile = async (file: File): Promise<void> => {
+  const uploadSingleFile = async (file: File): Promise<string | null> => {
     const CHUNK_SIZE = 4 * 1024 * 1024;
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
     const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    let uploadedRelPath: string | null = null;
 
     for (let idx = 0; idx < totalChunks; idx++) {
       const start = idx * CHUNK_SIZE;
       const end = Math.min(file.size, start + CHUNK_SIZE);
       const chunk = file.slice(start, end);
 
-      await uploadChunk(chunk, file.name, uploadId, idx, totalChunks, (loadedInChunk) => {
+      const res = await uploadChunk(chunk, file.name, uploadId, idx, totalChunks, (loadedInChunk) => {
         const totalLoaded = start + loadedInChunk;
         const pct = file.size > 0 ? Math.min(100, Math.round((totalLoaded / file.size) * 100)) : 100;
         setUploading({ filename: file.name, pct });
       });
+      if (res.relativePath) {
+        uploadedRelPath = res.relativePath;
+      }
     }
+
+    return uploadedRelPath;
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -839,6 +864,18 @@ export default function App() {
 
                   <button
                     type="button"
+                    onClick={() => {
+                      setSplitTargetMovie(localMovies[0] || null);
+                      setSplitModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    Chia nhỏ video
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => fetchMovies()}
                     disabled={loading}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
@@ -1123,7 +1160,21 @@ export default function App() {
                         </div>
 
                         {movie.source !== 'github' && (
-                          <div className="shrink-0 pt-0.5">
+                          <div className="shrink-0 pt-0.5 flex items-center gap-1">
+                            {movie.source === 'local-server' && !isConfirming && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSplitTargetMovie(movie);
+                                  setSplitModalOpen(true);
+                                }}
+                                title="Chia nhỏ video thành nhiều phần"
+                                aria-label={`Chia nhỏ ${movie.name}`}
+                                className="p-1 text-zinc-600 hover:text-zinc-200 transition-colors cursor-pointer"
+                              >
+                                <Scissors className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {isConfirming ? (
                               <div className="flex items-center gap-1.5 text-xs">
                                 <button
@@ -1273,6 +1324,42 @@ export default function App() {
         user={authUser}
         onClose={() => setAuthModalOpen(false)}
         onAuthChanged={(u) => setAuthUser(u)}
+      />
+
+      <SplitVideoModal
+        open={splitModalOpen}
+        initialMovie={splitTargetMovie}
+        localMovies={localMovies}
+        hasFfmpeg={hasFfmpeg}
+        onClose={() => setSplitModalOpen(false)}
+        onUploadAndSplitFile={async (file) => {
+          setUploading({ filename: file.name, pct: 0 });
+          const relPath = await uploadSingleFile(file);
+          setUploading(null);
+          await fetchMovies();
+          return relPath;
+        }}
+        onSplitCompleted={async (folder, firstPartPath) => {
+          const localRes = await fetch('/api/movies');
+          if (localRes.ok) {
+            const localData: { rootDir: string; hasFfmpeg?: boolean; movies: LocalMovieApi[] } =
+              await localRes.json();
+            const serverFfmpeg = localData.hasFfmpeg !== false;
+            const mapped = localData.movies.map((m) => mapLocalMovie(m, serverFfmpeg));
+            setLocalMovies(mapped);
+            setSelectedFolder(folder);
+            if (firstPartPath) {
+              const folderPlaylist = mapped.filter((m) => m.folder === folder);
+              const firstMovie =
+                folderPlaylist.find((m) => m.relativePath === firstPartPath) || folderPlaylist[0];
+              if (firstMovie) {
+                handlePlayMovie(firstMovie, folderPlaylist);
+              }
+            }
+          } else {
+            await fetchMovies();
+          }
+        }}
       />
     </div>
   );

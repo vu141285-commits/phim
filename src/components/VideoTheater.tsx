@@ -9,6 +9,7 @@ import {
   Loader2,
   Maximize,
   Minimize,
+  Music,
   Pause,
   PictureInPicture2,
   Play,
@@ -82,9 +83,14 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
       : 'direct';
 
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>(initialMode);
+  const playbackModeRef = useRef<PlaybackMode>(initialMode);
   const [probeInfo, setProbeInfo] = useState<MediaProbeInfo | null>(null);
   const [streamOffset, setStreamOffset] = useState(0);
   const [autoSwitchedNotice, setAutoSwitchedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    playbackModeRef.current = playbackMode;
+  }, [playbackMode]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
@@ -216,13 +222,22 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
       .then((data: MediaProbeInfo | null) => {
         if (cancelled || !data) return;
         setProbeInfo(data);
-        if (data.needsTranscode && data.hasFfmpeg && playbackMode === 'direct') {
-          pendingAutoPlayRef.current = pendingAutoPlayRef.current || isPlaying || shouldAutoPlay;
+        if (data.needsTranscode && data.hasFfmpeg && playbackModeRef.current === 'direct') {
+          pendingAutoPlayRef.current =
+            pendingAutoPlayRef.current || !videoRef.current?.paused || shouldAutoPlay;
           setPlaybackMode('auto');
           setAutoSwitchedNotice(
-            `Phát hiện codec ${[data.videoCodec, data.audioCodec].filter(Boolean).join('/').toUpperCase()} — tự động bật chế độ giải mã tương thích.`
+            `Phát hiện codec ${[data.videoCodec, data.audioCodec].filter(Boolean).join('/').toUpperCase()} — tự động chuyển sang luồng WebM (VP8/Opus) tương thích mọi trình duyệt.`
           );
           setReloadNonce((n) => n + 1);
+        } else if (
+          data.videoCodec === 'av1' &&
+          !data.hasFfmpeg &&
+          videoRef.current?.canPlayType('video/mp4; codecs="av01.0.04M.08"') === ''
+        ) {
+          setAutoSwitchedNotice(
+            'Video dùng chuẩn nén AV1 — cần cài AV1 Video Extension (Microsoft Store) hoặc FFmpeg trên máy để giải mã.'
+          );
         }
       })
       .catch(() => {
@@ -404,7 +419,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
       setRawTime(0);
       setAutoSwitchedNotice(
         mode === 'full'
-          ? 'Chế độ giải mã toàn phần (H.264/AAC) — tương thích tối đa.'
+          ? 'Chế độ giải mã WebM (VP8/Opus) toàn phần — tương thích mọi trình duyệt.'
           : 'Chế độ tương thích FFmpeg đang hoạt động.'
       );
     } else {
@@ -616,7 +631,18 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
             if (movie.source !== 'browser-file' && hasFfmpeg && playbackMode === 'auto') {
               pendingAutoPlayRef.current = true;
               setPlaybackMode('full');
-              setAutoSwitchedNotice('Đang chuyển sang giải mã toàn phần (H.264/AAC) để đảm bảo tương thích...');
+              setAutoSwitchedNotice(
+                'Đang chuyển sang luồng WebM (VP8/Opus) toàn phần để đảm bảo tương thích...'
+              );
+              setShouldAutoPlay(true);
+              setReloadNonce((n) => n + 1);
+              return;
+            }
+            if (movie.source === 'github' && !useDirectFallback) {
+              pendingAutoPlayRef.current = true;
+              setUseDirectFallback(true);
+              setPlaybackMode('direct');
+              setAutoSwitchedNotice('Đang thử phát trực tiếp từ CDN gốc của GitHub...');
               setShouldAutoPlay(true);
               setReloadNonce((n) => n + 1);
               return;
@@ -626,8 +652,11 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
             const codeDetail = mediaErr
               ? ` (Mã lỗi ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''})`
               : '';
+            const isAv1 = probeInfo?.videoCodec === 'av1';
             setErrorMsg(
-              movie.source === 'browser-file'
+              isAv1 && !hasFfmpeg
+                ? `Video này dùng chuẩn nén AV1 và máy chủ hiện chưa cài FFmpeg${codeDetail}. Trên Windows, bạn có thể cài miễn phí "AV1 Video Extension" từ Microsoft Store hoặc cài FFmpeg để CineGit tự chuyển sang H.264.`
+                : movie.source === 'browser-file'
                 ? `Trình duyệt không giải mã trực tiếp được định dạng ${movie.ext}${codeDetail}. Bạn có thể tải file lên Server để FFmpeg chuyển mã trực tiếp mọi định dạng.`
                 : `Không thể phát ${movie.ext}${codeDetail}. Bạn có thể thử phát lại, đổi chế độ phát hoặc tải file gốc về máy.`
             );
@@ -715,6 +744,18 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
           </div>
         )}
 
+        {/* Audio track cover stage when playing MP3/M4A/FLAC/WAV/AAC/OPUS */}
+        {['MP3', 'M4A', 'WAV', 'FLAC', 'AAC', 'OPUS'].includes(movie.ext) && !errorMsg && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none gap-3 pb-10">
+            <div className="w-24 h-24 rounded-full bg-zinc-900/90 border border-zinc-800 flex items-center justify-center shadow-2xl">
+              <Music className={`w-10 h-10 text-rose-500 ${isPlaying ? 'animate-pulse' : ''}`} />
+            </div>
+            <p className="text-xs font-mono uppercase tracking-widest text-zinc-400">
+              {movie.ext} Audio Stream
+            </p>
+          </div>
+        )}
+
         {/* Center play button when paused and no error */}
         {!isPlaying && !isBuffering && !errorMsg && (
           <button
@@ -738,12 +779,28 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                 type="button"
                 onClick={() => {
                   setErrorMsg(null);
+                  setShouldAutoPlay(true);
                   setReloadNonce((n) => n + 1);
                 }}
                 className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium transition-colors cursor-pointer"
               >
                 Thử phát lại
               </button>
+              {movie.source !== 'browser-file' && hasFfmpeg && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setUseDirectFallback(false);
+                    setPlaybackMode('full');
+                    setShouldAutoPlay(true);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                  className="px-4 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-medium transition-colors cursor-pointer"
+                >
+                  Giải mã FFmpeg
+                </button>
+              )}
               {movie.source === 'browser-file' && onUploadToServerForTranscode && (
                 <button
                   type="button"
@@ -760,6 +817,8 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                     setErrorMsg(null);
                     setPlaybackMode('direct');
                     setUseDirectFallback(true);
+                    setShouldAutoPlay(true);
+                    setReloadNonce((n) => n + 1);
                   }}
                   className="px-4 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-medium transition-colors cursor-pointer"
                 >
@@ -999,7 +1058,7 @@ export const VideoTheater: React.FC<VideoTheaterProps> = ({
                             : 'text-zinc-300 hover:bg-zinc-800'
                         }`}
                       >
-                        Giải mã lại toàn phần (H.264/AAC)
+                        Giải mã WebM toàn phần (VP8/Opus)
                       </button>
                     </div>
                   )}

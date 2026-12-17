@@ -64,7 +64,7 @@ export const GitHubSourcePanel: React.FC<GitHubSourcePanelProps> = ({
 
   // Release upload state
   const [targetOwnerRepo, setTargetOwnerRepo] = useState('vu141285-commits/phim');
-  const [targetTag, setTargetTag] = useState('no');
+  const [targetTag, setTargetTag] = useState('meocuocsong');
   const [releaseUploadState, setReleaseUploadState] = useState<{
     stage: 'chunking' | 'publishing';
     filename: string;
@@ -382,7 +382,7 @@ export const GitHubSourcePanel: React.FC<GitHubSourcePanelProps> = ({
         ref={releaseFileInputRef}
         type="file"
         multiple
-        accept=".mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.vtt,.srt,.ass,.ssa,.jpg,.jpeg,.png,.webp"
+        accept=".mp4,.m4v,.webm,.mkv,.mov,.avi,.flv,.wmv,.ts,.m2ts,.mts,.vob,.3gp,.3g2,.mpg,.mpeg,.rmvb,.rm,.asf,.divx,.f4v,.ogv,.ogg,.mxf,.mp3,.m4a,.wav,.flac,.aac,.opus,.vtt,.srt,.ass,.ssa,.jpg,.jpeg,.png,.webp"
         className="hidden"
         onChange={(e) => {
           handleUploadToGitHubRelease(e.target.files);
@@ -540,7 +540,7 @@ export const GitHubSourcePanel: React.FC<GitHubSourcePanelProps> = ({
               type="text"
               value={repoInput}
               onChange={(e) => setRepoInput(e.target.value)}
-              placeholder="Ví dụ: https://github.com/vu141285-commits/phim/releases/tag/no"
+              placeholder="Ví dụ: https://github.com/vu141285-commits/phim/releases"
               className="w-full pl-10 pr-4 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-rose-500 transition-colors"
             />
           </div>
